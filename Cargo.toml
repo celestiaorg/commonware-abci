@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = ["abci", "simplex"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/commonwarexyz/monorepo"
+
+[workspace.dependencies]
+commonware-abci = { path = "abci" }
+
+# Generic ABCI layer
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+hex = "0.4"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tendermint-proto = "0.41"
+thiserror = "2"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+
+# Commonware (simplex implementation)
+commonware-actor = "2026.11.0"
+commonware-broadcast = "2026.11.0"
+commonware-codec = "2026.11.0"
+commonware-consensus = "2026.11.0"
+commonware-cryptography = "2026.11.0"
+commonware-p2p = "2026.11.0"
+commonware-parallel = "2026.11.0"
+commonware-resolver = "2026.11.0"
+commonware-runtime = "2026.11.0"
+commonware-storage = "2026.11.0"
+commonware-stream = "2026.11.0"
+commonware-utils = "2026.11.0"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+
+[profile.release]
+debug = 1
