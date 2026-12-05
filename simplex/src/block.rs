@@ -16,6 +16,14 @@
 //! - the certificate's signer set becomes the app's `decided_last_commit` (rewards, liveness
 //!   tracking/slashing), identical on every node because it is part of the block.
 //!
+//! # Other consensus payload
+//!
+//! - `evidence`: double-signing evidence ([`Evidence`]), passed to the app as `misbehavior`.
+//! - `registry`: consensus registry transactions ([`RegistryTx`]: node-key bindings, observers).
+//! - `config`: in the last block of each epoch, the [`EpochConfig`] of the next epoch (stake-weighted
+//!   validator set + registry), so that state-syncing nodes and light clients can follow
+//!   validator-set changes epoch by epoch from a trusted block.
+//!
 //! Simplex only agrees on the block's SHA-256 digest; blocks themselves are disseminated (and
 //! backfilled) by marshal.
 
@@ -27,6 +35,15 @@ use commonware_codec::{
 use commonware_consensus::{Heightable, simplex::types::Finalization, types::Height};
 use commonware_cryptography::{Digestible, Hasher, Sha256, sha256::Digest};
 
+pub use crate::config::MAX_VALIDATORS;
+use crate::{
+    config::{
+        EpochConfig, MAX_EPOCH_CONFIG_SIZE, MAX_REGISTRY_TX_SIZE, MAX_REGISTRY_TXS, RegistryTx,
+    },
+    evidence::{Evidence, MAX_EVIDENCE, MAX_EVIDENCE_SIZE},
+};
+
+/// ed25519 certificates (patched for stake weights and separate signing keys, see `vendor/`).
 pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
 
 /// Maximum number of transactions in a block.
@@ -35,10 +52,11 @@ pub const MAX_TXS: usize = 500;
 pub const MAX_TX_BYTES: usize = 16 * 1024;
 /// Maximum total transaction bytes in a block (soft limit enforced by the proposer/verifier).
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum validator set size (bounds certificate decoding).
-pub const MAX_VALIDATORS: usize = 1024;
 /// Maximum app hash length.
 pub const MAX_APP_HASH: usize = 64;
+
+/// A single participant's finalize signature (on the attested proposal).
+pub type Vote = commonware_cryptography::certificate::Attestation<Scheme>;
 
 /// A finalized, executed ancestor: its finalization certificate and the app hash it produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +67,22 @@ pub struct Attestation {
     pub app_hash: Bytes,
     /// Finalization certificate of the attested block.
     pub finalization: Finalization<Scheme, Digest>,
+    /// Finalize votes the proposer received after the certificate was formed. A certificate
+    /// only needs > 2/3 of the stake, so without these, validators whose votes arrive a little
+    /// later would be recorded as absent in `decided_last_commit` (and jailed for downtime).
+    pub late_votes: Vec<Vote>,
+}
+
+impl Attestation {
+    /// Every participant that signed the attested block (certificate + late votes).
+    pub fn signers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.finalization
+            .certificate
+            .signers
+            .iter()
+            .map(|p| p.get())
+            .chain(self.late_votes.iter().map(|v| v.signer.get()))
+    }
 }
 
 impl Write for Attestation {
@@ -56,12 +90,16 @@ impl Write for Attestation {
         self.height.write(buf);
         self.app_hash.write(buf);
         self.finalization.write(buf);
+        self.late_votes.write(buf);
     }
 }
 
 impl EncodeSize for Attestation {
     fn encode_size(&self) -> usize {
-        self.height.encode_size() + self.app_hash.encode_size() + self.finalization.encode_size()
+        self.height.encode_size()
+            + self.app_hash.encode_size()
+            + self.finalization.encode_size()
+            + self.late_votes.encode_size()
     }
 }
 
@@ -73,6 +111,7 @@ impl Read for Attestation {
             height: Height::read(buf)?,
             app_hash: Bytes::read_cfg(buf, &RangeCfg::new(0..=MAX_APP_HASH))?,
             finalization: Finalization::read_cfg(buf, &MAX_VALIDATORS)?,
+            late_votes: Vec::<Vote>::read_cfg(buf, &(RangeCfg::new(0..=MAX_VALIDATORS), ()))?,
         })
     }
 }
@@ -94,6 +133,12 @@ pub struct Block {
     pub attested: Height,
     /// Optional attestation of an executed ancestor above `parent.attested`.
     pub attestation: Option<Attestation>,
+    /// Double-signing evidence.
+    pub evidence: Vec<Evidence>,
+    /// Consensus registry transactions.
+    pub registry: Vec<RegistryTx>,
+    /// Configuration of the next epoch (only in the last block of an epoch).
+    pub config: Option<EpochConfig>,
 
     /// Cached digest (not encoded).
     digest: Digest,
@@ -109,6 +154,33 @@ impl Block {
         attested: Height,
         attestation: Option<Attestation>,
     ) -> Self {
+        Self::with_payload(
+            parent,
+            height,
+            timestamp,
+            proposer,
+            txs,
+            attested,
+            attestation,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_payload(
+        parent: Digest,
+        height: Height,
+        timestamp: u64,
+        proposer: [u8; 32],
+        txs: Vec<Bytes>,
+        attested: Height,
+        attestation: Option<Attestation>,
+        evidence: Vec<Evidence>,
+        registry: Vec<RegistryTx>,
+        config: Option<EpochConfig>,
+    ) -> Self {
         let mut block = Self {
             parent,
             height,
@@ -117,6 +189,9 @@ impl Block {
             txs,
             attested,
             attestation,
+            evidence,
+            registry,
+            config,
             digest: Digest::from([0u8; 32]),
         };
         block.digest = Sha256::hash(&[&block.encode()]);
@@ -150,6 +225,9 @@ impl Write for Block {
         self.txs.write(buf);
         self.attested.write(buf);
         self.attestation.write(buf);
+        self.evidence.write(buf);
+        self.registry.write(buf);
+        self.config.write(buf);
     }
 }
 
@@ -162,6 +240,9 @@ impl EncodeSize for Block {
             + self.txs.encode_size()
             + self.attested.encode_size()
             + self.attestation.encode_size()
+            + self.evidence.encode_size()
+            + self.registry.encode_size()
+            + self.config.encode_size()
     }
 }
 
@@ -179,7 +260,11 @@ impl Read for Block {
         )?;
         let attested = Height::read(buf)?;
         let attestation = Option::<Attestation>::read_cfg(buf, &())?;
-        Ok(Self::new(
+        let evidence = Vec::<Evidence>::read_cfg(buf, &(RangeCfg::new(0..=MAX_EVIDENCE), ()))?;
+        let registry =
+            Vec::<RegistryTx>::read_cfg(buf, &(RangeCfg::new(0..=MAX_REGISTRY_TXS), ()))?;
+        let config = Option::<EpochConfig>::read_cfg(buf, &())?;
+        Ok(Self::with_payload(
             parent,
             height,
             timestamp,
@@ -187,6 +272,9 @@ impl Read for Block {
             txs,
             attested,
             attestation,
+            evidence,
+            registry,
+            config,
         ))
     }
 }
@@ -225,6 +313,14 @@ impl commonware_consensus::BoundedBlock for Block {
             + UInt::<u32>::MAX_ENCODE_SIZE
             + MAX_APP_HASH
             + Finalization::<Scheme, Digest>::max_encode_size(MAX_VALIDATORS as u32)
+            + 5
+            + MAX_VALIDATORS * (5 + 64)
+            + 5
+            + MAX_EVIDENCE * MAX_EVIDENCE_SIZE
+            + 5
+            + MAX_REGISTRY_TXS * MAX_REGISTRY_TX_SIZE
+            + 1
+            + MAX_EPOCH_CONFIG_SIZE
     }
 }
 
@@ -271,6 +367,11 @@ mod tests {
                 height: Height::new(6),
                 app_hash: Bytes::from_static(&[7; 32]),
                 finalization,
+                late_votes: vec![
+                    Finalize::sign(&schemes[3], proposal.clone())
+                        .unwrap()
+                        .attestation,
+                ],
             }),
         );
         let dec = Block::decode(b.encode()).unwrap();
@@ -285,5 +386,85 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(signers.len(), 3);
+        assert_eq!(dec_signers(&b), vec![0, 1, 2, 3]);
+    }
+
+    fn dec_signers(b: &Block) -> Vec<u32> {
+        let mut s: Vec<u32> = b.attestation.as_ref().unwrap().signers().collect();
+        s.sort();
+        s
+    }
+
+    /// Stake-weighted quorums (vendored patch): 2 of 4 signers suffice if they hold > 2/3 of the
+    /// stake; 3 of 4 do not if they hold less. Participants are network keys while votes are
+    /// signed with separate consensus keys.
+    #[test]
+    fn weighted_quorum_with_separate_signing_keys() {
+        let node: Vec<_> = (0..4u64)
+            .map(|i| ed25519::PrivateKey::from_seed(100 + i))
+            .collect();
+        let cons: Vec<_> = (0..4u64).map(ed25519::PrivateKey::from_seed).collect();
+        let mut pairs: Vec<_> = node
+            .iter()
+            .zip(&cons)
+            .zip([300u64, 300, 100, 100])
+            .map(|((n, c), w)| (n.public_key(), c.clone(), w))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let participants = Set::from_iter_dedup(pairs.iter().map(|p| p.0.clone()));
+        let signing: Vec<_> = pairs.iter().map(|p| p.1.public_key()).collect();
+        let weights: Vec<_> = pairs.iter().map(|p| p.2).collect();
+        let schemes: Vec<_> = pairs
+            .iter()
+            .map(|p| {
+                Scheme::with_signing_keys(
+                    b"ns",
+                    participants.clone(),
+                    signing.clone(),
+                    Some(p.1.clone()),
+                )
+                .with_weights(weights.clone())
+            })
+            .collect();
+        let proposal = Proposal::new(
+            Round::new(Epoch::zero(), View::new(3)),
+            View::new(2),
+            Sha256::hash(&[b"b"]),
+        );
+        let heavy: Vec<_> = (0..4).filter(|i| weights[*i] == 300).collect();
+        let light: Vec<_> = (0..4).filter(|i| weights[*i] == 100).collect();
+        let sign = |idx: &[usize]| -> Vec<Finalize<Scheme, Digest>> {
+            idx.iter()
+                .map(|i| Finalize::sign(&schemes[*i], proposal.clone()).unwrap())
+                .collect()
+        };
+        // 300 + 300 = 600 of 800 (> 2/3): certificate from only 2 of 4 participants.
+        let two = sign(&heavy);
+        let fin = Finalization::from_finalizes(&schemes[0], non_empty![@two.iter()], &Sequential)
+            .expect("2 heavy signers hold > 2/3 of the stake");
+        let mut rng = commonware_utils::test_rng();
+        assert!(fin.verify(&mut rng, &schemes[light[0]], &Sequential));
+        // 300 + 100 + 100 = 500 of 800 (< 2/3): 3 of 4 participants are not enough.
+        let three = sign(&[heavy[0], light[0], light[1]]);
+        assert!(
+            Finalization::from_finalizes(&schemes[0], non_empty![@three.iter()], &Sequential)
+                .is_err()
+        );
+        // Unweighted, the same 3 signers form a quorum (count-based N3f1, unchanged default).
+        let unweighted =
+            Scheme::with_signing_keys(b"ns", participants.clone(), signing.clone(), None);
+        assert!(
+            Finalization::from_finalizes(&unweighted, non_empty![@three.iter()], &Sequential)
+                .is_ok()
+        );
+        // Votes signed with a network key instead of the registered consensus key are rejected.
+        let impostor = Scheme::with_signing_keys(
+            b"ns",
+            participants.clone(),
+            pairs.iter().map(|p| p.0.clone()).collect(),
+            Some(node[0].clone()),
+        );
+        let forged = Finalize::sign(&impostor, proposal.clone()).unwrap();
+        assert!(!forged.verify(&mut rng, &schemes[0], &Sequential));
     }
 }

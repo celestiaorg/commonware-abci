@@ -206,6 +206,46 @@ impl Client {
         }
     }
 
+    pub async fn list_snapshots(&self) -> anyhow::Result<pb::ResponseListSnapshots> {
+        match self
+            .call(Req::ListSnapshots(pb::RequestListSnapshots {}))
+            .await?
+        {
+            Res::ListSnapshots(r) => Ok(r),
+            other => Err(unexpected("list_snapshots", other)),
+        }
+    }
+
+    pub async fn offer_snapshot(
+        &self,
+        req: pb::RequestOfferSnapshot,
+    ) -> anyhow::Result<pb::ResponseOfferSnapshot> {
+        match self.call(Req::OfferSnapshot(req)).await? {
+            Res::OfferSnapshot(r) => Ok(r),
+            other => Err(unexpected("offer_snapshot", other)),
+        }
+    }
+
+    pub async fn load_snapshot_chunk(
+        &self,
+        req: pb::RequestLoadSnapshotChunk,
+    ) -> anyhow::Result<pb::ResponseLoadSnapshotChunk> {
+        match self.call(Req::LoadSnapshotChunk(req)).await? {
+            Res::LoadSnapshotChunk(r) => Ok(r),
+            other => Err(unexpected("load_snapshot_chunk", other)),
+        }
+    }
+
+    pub async fn apply_snapshot_chunk(
+        &self,
+        req: pb::RequestApplySnapshotChunk,
+    ) -> anyhow::Result<pb::ResponseApplySnapshotChunk> {
+        match self.call(Req::ApplySnapshotChunk(req)).await? {
+            Res::ApplySnapshotChunk(r) => Ok(r),
+            other => Err(unexpected("apply_snapshot_chunk", other)),
+        }
+    }
+
     pub async fn commit(&self) -> anyhow::Result<pb::ResponseCommit> {
         match self.call(Req::Commit(pb::RequestCommit {})).await? {
             Res::Commit(r) => Ok(r),

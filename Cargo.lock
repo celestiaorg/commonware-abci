@@ -936,8 +936,6 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14831a17fec0a5925d4c607c34aeb8d9963e17ae151abb858bd12b29cf745c5a"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -966,8 +964,6 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae2a3ba5b6393574f49f984dd80d94a8f95025ffba0a2f8b5a79fbb2b317596"
 dependencies = [
  "ahash",
  "anyhow",

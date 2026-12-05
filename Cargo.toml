@@ -47,5 +47,10 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 rand_core = { version = "0.10.1", default-features = false }
 
+# Stake-weighted quorums for simplex (see vendor/README.md and vendor/weighted-quorum.patch).
+[patch.crates-io]
+commonware-consensus = { path = "vendor/commonware-consensus" }
+commonware-cryptography = { path = "vendor/commonware-cryptography" }
+
 [profile.release]
 debug = 1

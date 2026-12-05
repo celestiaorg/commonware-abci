@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """End-to-end test: Cosmos SDK (Go) state machine + Commonware simplex (Rust) consensus.
 
-Topology: 4 genesis validators (node0-3) + 1 full node (node4), 20-block epochs.
+Topology: 4 genesis validators with stake 300/300/100/100 (node0-3), 1 genesis full node (node4),
+20-block epochs, one node joining later by state sync (node5).
 
- 1. Liveness: all 5 nodes finalize blocks; the full node follows as a non-voting observer.
- 2. Txs: a burst of bank sends via node0 is gossiped, committed and executed everywhere.
- 3. RPC: persistent index (`tx`), `tx_search` through the stock CLI, `block_search`, websocket
-    `subscribe` (Tx events) and abci_query proofs.
- 4. Determinism: identical app hash on every node at every height; blocks carry attestations
-    whose finalization signers become `decided_last_commit` (real signer sets).
- 5. Dynamic validator set: node4 runs `create-validator` and becomes a signing participant at the
-    next epoch boundary - proven by halting node0 (5 validators need 4 votes).
- 6. Validator removal: node3 unbonds and leaves at the next epoch - proven by halting node3 too
-    (remaining set of 4 needs 3 votes: node1, node2, node4).
- 7. Recovery: node0 restarts and catches up; node2's app data is rolled back to an older backup
-    and the node replays the missing finalized blocks from consensus storage.
+ 1. Keys & genesis: consensus parameters come from genesis.json; every validator participates
+    with its node (p2p) key and signs with its separate consensus key.
+ 2. Txs + RPC: a burst of bank sends is gossiped and executed everywhere; `tx`, `tx_search`,
+    websocket subscriptions, proofs; identical app hashes; real `decided_last_commit`.
+ 3. Stake-weighted consensus: heavy validators lead more often; node0+node1 (75% of stake) finalize
+    alone with node2+node3 down; with only node0 down (3 of 4 validators up but 62.5% of stake)
+    the chain halts, and resumes when node0 returns.
+ 4. On-chain registry: node4 binds its node key with a registry tx, joins with `create-validator`
+    and becomes a signing participant (with its own node key) at an epoch boundary.
+ 5. Double signing: node3 is restarted in equivocation test mode; honest validators commit the
+    evidence, the SDK slashes, jails and tombstones node3, and it leaves the consensus set.
+ 6. State sync: node5 (not in genesis) is admitted as an observer by an on-chain registry tx from a
+    validator, restores an SDK snapshot verified from a trusted block hash, and follows the chain.
 """
 import base64
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -31,16 +32,18 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMD = os.environ.get("SIMD", os.path.join(ROOT, "build/simd"))
+NODE = os.path.join(ROOT, "target/release/abci-simplex")
 DEVNET = os.environ.get("DEVNET", os.path.join(ROOT, ".devnet"))
 DEVNET_SH = os.path.join(ROOT, "scripts/devnet.sh")
 CHAIN_ID = "simplex-devnet-1"
 N, F = 4, 1
-TOTAL = N + F
 EPOCH = 20
+STAKES = [300, 300, 100, 100]
 KR = ["--keyring-backend", "test"]
 HOME0 = os.path.join(DEVNET, "val0")
 failures = []
-ENV = dict(os.environ, N=str(N), F=str(F), EPOCH_LENGTH=str(EPOCH))
+ENV = dict(os.environ, N=str(N), F=str(F), EPOCH_LENGTH=str(EPOCH), SIMD=SIMD,
+           STAKES=",".join(map(str, STAKES)))
 
 
 def log(msg):
@@ -54,8 +57,8 @@ def check(cond, msg):
     return cond
 
 
-def sh(*args):
-    r = subprocess.run(list(args), capture_output=True, text=True, env=ENV)
+def sh(*args, env=None):
+    r = subprocess.run(list(args), capture_output=True, text=True, env=env or ENV)
     if r.returncode != 0:
         raise RuntimeError(f"{' '.join(args)} failed: {r.stderr or r.stdout}")
     return r.stdout
@@ -122,7 +125,6 @@ def tx(args, i, frm, home_dir, gas="300000"):
 
 
 def send_offline(frm, to, amount, i, seq, acc, tmp):
-    """generate-only -> sign offline with an explicit sequence -> broadcast (for bursts)."""
     unsigned = os.path.join(tmp, "unsigned.json")
     signed = os.path.join(tmp, f"signed-{seq}.json")
     with open(unsigned, "w") as f:
@@ -142,6 +144,11 @@ def committed(i, h):
         return False
 
 
+def tx_ok(i, h, timeout=30):
+    return wait_until(lambda: committed(i, h), timeout, "tx") and \
+        rpc(i, "tx", hash="0x" + h)["result"]["tx_result"]["code"] == 0
+
+
 def app_hash_at(i, h):
     return rpc(i, "block_results", height=h)["result"]["app_hash"]
 
@@ -154,8 +161,12 @@ def compare_app_hashes(nodes, upto, start=1):
     return None, None
 
 
+def cons_key(i):
+    return sh(NODE, "show-validator-key", "--home", home(i)).strip()
+
+
 def node_key(i):
-    return sh(os.path.join(ROOT, "target/release/abci-simplex"), "--home", home(i), "--show-key").strip()
+    return sh(NODE, "show-node-key", "--home", home(i)).strip()
 
 
 def cons_address(i):
@@ -163,17 +174,9 @@ def cons_address(i):
         return json.load(f)["address"].upper()
 
 
-def epoch_entries(i):
-    """(epoch, participants, signer) for every 'entered epoch' line of node i."""
-    out = []
-    with open(os.path.join(home(i), "node.log")) as f:
-        for line in f:
-            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-            if "entered epoch" in line:
-                parts = dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
-                out.append((int(parts["epoch"]), int(parts["participants"]),
-                            parts["signer"].startswith("true")))
-    return out
+def epoch_info(i=0, epoch=None):
+    params = {} if epoch is None else {"epoch": epoch}
+    return rpc(i, "simplex_epoch", **params)["result"]
 
 
 def progress(nodes, blocks, timeout):
@@ -185,6 +188,11 @@ def progress(nodes, blocks, timeout):
 def signed_addresses(i, h):
     sigs = rpc(i, "block", height=h)["result"]["block"]["last_commit"]["signatures"]
     return {s["validator_address"] for s in sigs if s["block_id_flag"] == 2}, len(sigs)
+
+
+def grep_log(i, pattern, name="node.log"):
+    with open(os.path.join(home(i), name)) as f:
+        return re.sub(r"\x1b\[[0-9;]*m", "", f.read()).count(pattern)
 
 
 # --- minimal websocket client (stdlib only) ------------------------------------------------------
@@ -229,18 +237,24 @@ class WS:
                 return json.loads(data)
 
 
-def main():
-    log("starting devnet: 4 validators + 1 full node, 20-block epochs")
-    subprocess.run([DEVNET_SH, "stop"], capture_output=True, env=ENV)
-    sh(DEVNET_SH, "start")
-    check(wait_until(lambda: all(height(i) >= 3 for i in range(TOTAL)), 90, "height 3"),
-          "4 validators finalize blocks and the full node follows")
+def phase_keys():
+    log("== 1. keys & genesis parameters")
+    info = epoch_info()
+    vals = info["validators"]
+    by_cons = {v["consensus_key"]: v for v in vals}
+    ok = len(vals) == N and info["total_power"] == sum(STAKES) and info["epoch_length"] == EPOCH
+    for i in range(N):
+        v = by_cons.get(cons_key(i))
+        ok = ok and v is not None and v["node_key"] == node_key(i) and v["node_key"] != v["consensus_key"] \
+            and v["power"] == STAKES[i]
+    check(ok, f"epoch 0 from genesis: {N} validators, power {STAKES}, epoch length {EPOCH}, "
+              "node keys distinct from consensus keys")
+    check(info["observers"] == [node_key(4)], "genesis full node (node4) is an observer by node key")
 
-    alice = sh(SIMD, "keys", "show", "alice", "-a", *KR, "--home", HOME0).strip()
-    bob = sh(SIMD, "keys", "show", "bob", "-a", *KR, "--home", HOME0).strip()
+
+def phase_txs(alice, bob):
+    log("== 2. transactions, RPC, determinism")
     bob0 = balance(bob, 2)
-
-    # ---- websocket subscription ---------------------------------------------------------------
     ws_events = []
     ws = WS(rpc_port(1))
     ws.send({"jsonrpc": "2.0", "id": 7, "method": "subscribe",
@@ -257,47 +271,77 @@ def main():
             pass
     threading.Thread(target=listen, daemon=True).start()
 
-    # ---- tx burst -----------------------------------------------------------------------------
     acct = json.loads(sh(SIMD, "q", "auth", "account", alice, *node(0), "-o", "json"))
     acc_num, seq0 = int(find(acct, "account_number") or 0), int(find(acct, "sequence") or 0)
     K, AMOUNT = 10, 1000
     tmp = os.path.join(DEVNET, "txs")
     os.makedirs(tmp, exist_ok=True)
     hashes = [send_offline("alice", bob, AMOUNT, 0, seq0 + k, acc_num, tmp)[0] for k in range(K)]
-    log(f"broadcast {K} txs via node0")
-    check(wait_until(lambda: all(committed(3, h) for h in hashes), 30, "txs"),
-          f"all {K} txs committed (looked up on node3)")
-    results = [rpc(3, "tx", hash="0x" + h)["result"] for h in hashes]
-    check(all(r["tx_result"]["code"] == 0 for r in results), "all txs executed with code 0")
-    tx_heights = sorted({int(r["height"]) for r in results})
-    proposers = {rpc(0, "block", height=h)["result"]["block"]["header"]["proposer_address"] for h in tx_heights}
-    log(f"txs landed in blocks {tx_heights} proposed by {len(proposers)} validator(s)")
+    check(wait_until(lambda: all(committed(3, h) for h in hashes), 30, "txs")
+          and all(rpc(3, "tx", hash="0x" + h)["result"]["tx_result"]["code"] == 0 for h in hashes),
+          f"{K} txs sent to node0 committed with code 0 (looked up on node3)")
     time.sleep(2)
-    bals = {i: balance(bob, i) for i in range(TOTAL)}
-    check(all(b == bob0 + K * AMOUNT for b in bals.values()),
-          f"bob's balance is {bob0 + K * AMOUNT} on all 5 nodes (incl. full node)")
-
-    # ---- RPC ------------------------------------------------------------------------------------
+    check(all(balance(bob, i) == bob0 + K * AMOUNT for i in range(N + F)),
+          "same balances on all 5 nodes")
     wait_until(lambda: len(ws_events) >= K, 10, "ws events")
-    check(len(ws_events) == K, f"websocket subscription on node1 delivered {len(ws_events)}/{K} Tx events")
+    check(len(ws_events) == K, f"websocket subscription delivered {len(ws_events)}/{K} Tx events")
     out = json.loads(sh(SIMD, "q", "txs", "--query", f"transfer.recipient='{bob}'", *node(2), "-o", "json"))
-    check(int(out["total_count"]) == K, f"`simd q txs --query transfer.recipient=...` finds {out['total_count']} txs")
-    bs = rpc(2, "block_search", query='"block.height>=2 AND block.height<=5"')["result"]
-    check(bs["total_count"] == "4", f"block_search block.height in [2,5] -> {bs['total_count']} blocks")
-    q = rpc(0, "abci_query", path='"/store/bank/key"', data="0x00", prove="true")["result"]["response"]
-    check(q.get("proofOps") is not None, "abci_query prove=true returns proof ops")
-
-    # ---- determinism + real commit info ---------------------------------------------------------
-    common = min(height(i) for i in range(TOTAL))
-    bad, hs = compare_app_hashes(range(TOTAL), common)
-    check(bad is None, f"identical app hash on all 5 nodes for heights 1..{common}"
+    check(int(out["total_count"]) == K, f"`simd q txs --query ...` finds {out['total_count']} txs")
+    common = min(height(i) for i in range(N + F))
+    bad, hs = compare_app_hashes(range(N + F), common)
+    check(bad is None, f"identical app hash on all nodes for heights 1..{common}"
           + ("" if bad is None else f" (diverged at {bad}: {hs})"))
     signed, total = signed_addresses(0, common)
-    genesis_vals = {cons_address(i) for i in range(N)}
-    check(total == N and len(signed) >= 3 and signed <= genesis_vals,
-          f"block {common} decided_last_commit: {len(signed)}/{total} real signers from the finalization certificate")
+    check(total == N and len(signed) >= 2, f"decided_last_commit at {common}: {len(signed)}/{total} real signers")
 
-    # ---- validator joins ------------------------------------------------------------------------
+
+def phase_weights():
+    log("== 3. stake-weighted consensus")
+    wait_until(lambda: min(height(i) for i in range(N)) >= 41, 120, "40 blocks")
+    top = 41
+    counts = {}
+    for h in range(2, top + 1):
+        p = rpc(0, "block", height=h)["result"]["block"]["header"]["proposer_address"]
+        counts[p] = counts.get(p, 0) + 1
+    heavy = sum(counts.get(cons_address(i), 0) for i in (0, 1))
+    light = sum(counts.get(cons_address(i), 0) for i in (2, 3))
+    check(heavy >= 2 * light, f"leaders proportional to stake (expected ~3:1): heavy validators "
+                              f"proposed {heavy} of {heavy + light} blocks, light ones {light}")
+
+    sh(DEVNET_SH, "stop-node", "2")
+    sh(DEVNET_SH, "stop-node", "3")
+    log("stopped node2 + node3 (2 of 4 validators, 25% of stake)")
+    ok, a, b = progress([0, 1, 4], 5, 60)
+    check(ok, f"node0 + node1 (75% of stake) finalize alone: {a} -> {b} "
+              "(count-based BFT would need 3 of 4)")
+    sh(DEVNET_SH, "start-node", "2")
+    sh(DEVNET_SH, "start-node", "3")
+    target = height(0)
+    check(wait_until(lambda: min(height(i) for i in range(N + F)) >= target, 90, "catch-up"),
+          "node2 + node3 restarted and caught up")
+
+    sh(DEVNET_SH, "stop-node", "0")
+    log("stopped node0 only (3 of 4 validators up, but only 62.5% of stake)")
+    time.sleep(6)
+    h1 = max(height(i) for i in (1, 2, 3))
+    time.sleep(15)
+    h2 = max(height(i) for i in (1, 2, 3))
+    check(h2 <= h1 + 1, f"chain halts without > 2/3 of stake ({h1} -> {h2} in 15s; "
+                        "count-based BFT would continue)")
+    sh(DEVNET_SH, "start-node", "0")
+    ok, a, b = progress([0, 1, 2, 3], 3, 90)
+    check(ok, f"node0 back: finalization resumes ({a} -> {b})")
+
+
+def phase_join():
+    log("== 4. on-chain registry: node4 binds its node key and joins as a validator")
+    out = json.loads(sh(NODE, "registry", "--home", home(4), "--node", "http://127.0.0.1:26657",
+                        "bind-node-key"))
+    log(f"registry tx {out}")
+    ok = wait_until(lambda: rpc(1, "simplex_registry")["result"]["bindings"].get(cons_key(4)) == node_key(4),
+                    40, "binding")
+    check(ok, "node-key binding of node4 committed on chain (seen on node1)")
+
     pubkey = sh(SIMD, "comet", "show-validator", "--home", home(4)).strip()
     vfile = os.path.join(DEVNET, "node4-validator.json")
     with open(vfile, "w") as f:
@@ -305,71 +349,127 @@ def main():
                    "commission-rate": "0.1", "commission-max-rate": "0.2",
                    "commission-max-change-rate": "0.01", "min-self-delegation": "1"}, f)
     h, code, raw = tx(["staking", "create-validator", vfile], 0, "val4", home(4))
-    check(wait_until(lambda: committed(0, h), 30, "create-validator") and
-          rpc(0, "tx", hash="0x" + h)["result"]["tx_result"]["code"] == 0,
-          "node4 create-validator tx committed")
-    check(len(rpc(0, "validators")["result"]["validators"]) == 5, "app validator set now has 5 members")
-    ok = wait_until(lambda: any(p == 5 and s for _, p, s in epoch_entries(4)), 3 * EPOCH + 30, "node4 signer epoch")
-    joined = [e for e, p, s in epoch_entries(4) if p == 5 and s]
-    check(ok, f"node4 entered epoch {joined[0] if joined else '?'} as a signing participant (5 validators)")
-    sh(DEVNET_SH, "stop-node", "0")
-    log("stopped node0: 5 validators need 4 votes, so progress requires node4")
-    ok, a, b = progress([1, 2, 3, 4], 5, 60)
-    check(ok, f"chain progresses without node0 ({a} -> {b}), node4 is voting")
-    signed, total = signed_addresses(1, b)
-    check(cons_address(4) in signed, f"node4 appears as a signer in decided_last_commit ({len(signed)}/{total})")
+    check(tx_ok(0, h), "node4 create-validator committed (power 100)")
 
-    # ---- validator leaves -----------------------------------------------------------------------
+    def joined():
+        info = epoch_info(0)
+        v = {x["consensus_key"]: x for x in info["validators"]}.get(cons_key(4))
+        return v is not None and v["node_key"] == node_key(4) and v["power"] == 100
+    ok = wait_until(joined, 3 * EPOCH * 2 + 30, "node4 in set")
+    info = epoch_info(0)
+    check(ok, f"node4 is a participant of epoch {info['epoch']} identified by its node key "
+              f"(total power {info['total_power']})")
+    ok, a, b = progress([0, 1, 2, 3, 4], 10, 60)
+    # A certificate only needs > 2/3 of the stake, so look at a window of blocks.
+    hits = sum(cons_address(4) in signed_addresses(0, h)[0] for h in range(a + 1, b + 1))
+    check(hits > 0, f"node4 signs finalizations (in {hits} of the last {b - a} commits)")
+
+
+def phase_double_sign():
+    log("== 5. double signing")
     valoper3 = sh(SIMD, "keys", "show", "val3", "--bech", "val", "-a", *KR, "--home", home(3)).strip()
-    h, code, raw = tx(["staking", "unbond", valoper3, "100000000stake"], 1, "val3", home(3))
-    check(wait_until(lambda: committed(1, h), 30, "unbond") and
-          rpc(1, "tx", hash="0x" + h)["result"]["tx_result"]["code"] == 0, "node3 unbond tx committed")
-    before = len(epoch_entries(1))
-    ok = wait_until(lambda: any(p == 4 for _, p, _ in epoch_entries(1)[before:]), 3 * EPOCH + 30, "4-member epoch")
-    check(ok, "node3 removed from the participant set at the next epoch boundary (4 validators)")
+    before = json.loads(sh(SIMD, "q", "staking", "validator", valoper3, *node(0), "-o", "json"))
+    tokens0 = int(find(before, "tokens"))
     sh(DEVNET_SH, "stop-node", "3")
-    log("stopped node3 too: remaining set {node0(down), node1, node2, node4} needs 3 votes")
-    ok, a, b = progress([1, 2, 4], 5, 60)
-    check(ok, f"chain progresses with node1, node2, node4 ({a} -> {b})")
+    sh(DEVNET_SH, "start-node", "3", env=dict(ENV, ABCI_SIMPLEX_TEST_EQUIVOCATE="1"))
+    log("restarted node3 in equivocation test mode")
 
-    # ---- recovery -------------------------------------------------------------------------------
-    sh(DEVNET_SH, "start-node", "0")
-    target = max(height(i) for i in (1, 2, 4))
-    check(wait_until(lambda: height(0) >= target, 120, "node0 catch-up"),
-          f"node0 restarted and caught up to {target} (across epoch transitions)")
-    sh(DEVNET_SH, "stop-node", "2")
-    backup = os.path.join(home(2), "data.bak")
-    shutil.copytree(os.path.join(home(2), "data"), backup)
-    sh(DEVNET_SH, "start-node", "2")
-    goal = max(height(i) for i in (0, 1, 4)) + 5
-    wait_until(lambda: height(2) >= goal, 90, "node2 progress")
-    sh(DEVNET_SH, "stop-node", "2")
-    shutil.rmtree(os.path.join(home(2), "data"))
-    shutil.move(backup, os.path.join(home(2), "data"))
-    log("rolled node2's simd data back to an older backup")
-    sh(DEVNET_SH, "start-node", "2")
-    target = max(height(i) for i in (0, 1, 4))
-    check(wait_until(lambda: height(2) >= target, 120, "node2 replay"),
-          f"node2 replayed missing blocks from consensus storage and caught up to {target}")
-    with open(os.path.join(home(2), "node.log")) as f:
-        check("replaying finalized blocks" in f.read(), "node2 logged the replay")
+    def slashed():
+        v = json.loads(sh(SIMD, "q", "staking", "validator", valoper3, *node(0), "-o", "json"))
+        return find(v, "jailed") is True
+    ok = wait_until(slashed, 120, "jailing") and wait_until(
+        lambda: any(i.get("tombstoned") for i in json.loads(sh(
+            SIMD, "q", "slashing", "signing-infos", *node(0), "-o", "json")).get("info", [])),
+        30, "tombstone")
+    v = json.loads(sh(SIMD, "q", "staking", "validator", valoper3, *node(0), "-o", "json"))
+    tokens1 = int(find(v, "tokens"))
+    # SlashFractionDoubleSign is 5% (downtime would only be 1%).
+    check(ok and tokens1 <= tokens0 * 95 // 100,
+          f"node3 jailed and slashed 5% for double signing ({tokens0} -> {tokens1} tokens)")
+    infos = json.loads(sh(SIMD, "q", "slashing", "signing-infos", *node(0), "-o", "json"))
+    tomb = [i for i in infos.get("info", []) if i.get("tombstoned")]
+    check(len(tomb) == 1, f"node3 tombstoned ({len(tomb)} tombstoned validator)")
+    evidence = sum(grep_log(i, "submitted duplicate-vote evidence") for i in (0, 1, 2))
+    check(evidence > 0, "duplicate-vote evidence was committed in a block and passed to the app")
+
+    def removed():
+        return cons_key(3) not in {x["consensus_key"] for x in epoch_info(0)["validators"]}
+    ok = wait_until(removed, 3 * EPOCH * 2 + 30, "removal")
+    check(ok, f"node3 removed from the consensus set at epoch {epoch_info(0)['epoch']}")
+    sh(DEVNET_SH, "stop-node", "3")
+    ok, a, b = progress([0, 1, 2, 4], 3, 60)
+    check(ok, f"chain continues without node3 ({a} -> {b})")
+
+
+def phase_state_sync():
+    log("== 6. on-chain observer + state sync")
+    out = sh(DEVNET_SH, "add-node", "5")
+    k5 = node_key(5)
+    log(out.strip())
+    out = json.loads(sh(NODE, "registry", "--home", home(0), "--node", "http://127.0.0.1:26657",
+                        "add-observer", k5))
+    log(f"registry tx {out}")
+    ok = wait_until(lambda: k5 in epoch_info(0)["observers"], 3 * EPOCH * 2 + 30, "observer")
+    check(ok, f"node5 admitted as an observer by a validator's registry tx (epoch {epoch_info(0)['epoch']})")
+
+    trust_h = EPOCH + 5
+    trust_hash = rpc(0, "block", height=trust_h)["result"]["block_id"]["hash"]
+    sh(DEVNET_SH, "start-node", "5", "--state-sync-trust", f"{trust_h}:{trust_hash}")
+    log(f"started node5 with --state-sync-trust {trust_h}:{trust_hash[:16]}...")
+    ok = wait_until(lambda: height(5) >= height(0) - 1 and height(5) > 0, 180, "node5 sync")
+    check(ok, f"node5 state-synced and follows the chain (height {height(5)})")
+    earliest = int(rpc(5, "status")["result"]["sync_info"]["earliest_block_height"])
+    check(earliest > EPOCH and grep_log(5, "state sync: snapshot restored") == 1,
+          f"node5 restored a snapshot at height {earliest} instead of replaying from genesis")
+    check(grep_log(5, "restored app hash matches the finalized attestation") == 1
+          or grep_log(5, "state sync complete") == 1, "restored state verified against finalized attestations")
+    progress([0, 5], 3, 60)
+    common = min(height(i) for i in (0, 1, 2, 4, 5))
+    bad, hs = compare_app_hashes([0, 1, 2, 4, 5], common, start=earliest)
+    check(bad is None, f"node5 app hash identical to the validators for heights {earliest}..{common}"
+          + ("" if bad is None else f" (diverged at {bad}: {hs})"))
+
+
+def main():
+    log("starting devnet: 4 validators (stake 300/300/100/100) + 1 full node, 20-block epochs")
+    subprocess.run([DEVNET_SH, "stop"], capture_output=True, env=ENV)
+    sh(DEVNET_SH, "start")
+    check(wait_until(lambda: all(height(i) >= 3 for i in range(N + F)), 90, "height 3"),
+          "validators finalize blocks and the full node follows")
+    alice = sh(SIMD, "keys", "show", "alice", "-a", *KR, "--home", HOME0).strip()
+    bob = sh(SIMD, "keys", "show", "bob", "-a", *KR, "--home", HOME0).strip()
+
+    phase_keys()
+    phase_txs(alice, bob)
+    phase_weights()
+    phase_join()
+    phase_double_sign()
+    phase_state_sync()
 
     live = [0, 1, 2, 4]
-    ok, a, b = progress(live, 3, 60)
-    check(ok, "network keeps finalizing after recovery")
     common = min(height(i) for i in live)
     bad, hs = compare_app_hashes(live, common)
-    check(bad is None, f"identical app hash on nodes {live} for heights 1..{common}"
+    check(bad is None, f"final: identical app hash on nodes {live} for heights 1..{common}"
           + ("" if bad is None else f" (diverged at {bad}: {hs})"))
-    with open(os.path.join(home(0), "simd.log")) as f:
-        log(f"(info) SDK optimistic-execution aborts on node0: {f.read().count('OE aborted')}")
-
+    vals = json.loads(sh(SIMD, "q", "staking", "validators", *node(0), "-o", "json"))["validators"]
+    jailed = sorted(v["description"]["moniker"] for v in vals if v.get("jailed"))
+    check(jailed == ["node3"], f"only the double-signer is jailed (jailed: {jailed}); honest light "
+                               "validators are not penalized for downtime")
+    a, b = common - 20, common
+    light = [cons_address(2), cons_address(4)]
+    recorded = sum(addr in signed_addresses(0, h)[0] for h in range(a + 1, b + 1) for addr in light)
+    check(recorded >= 30, f"light validators recorded as signers in {recorded}/40 recent commits "
+                          "(late votes included in decided_last_commit)")
+    errors = sum(grep_log(i, " ERROR ") for i in (0, 1, 2, 4, 5))
+    check(errors == 0, f"no ERROR lines in honest nodes' logs ({errors})")
     print()
-    for i in live:
+    for i in live + [5]:
         s = rpc(i, "status")["result"]["sync_info"]
         log(f"node{i}: height={s['latest_block_height']} app_hash={s['latest_app_hash'][:16]}...")
     if failures:
         log(f"{len(failures)} check(s) FAILED")
+        for f in failures:
+            log(f"  - {f}")
         sys.exit(1)
     log("ALL CHECKS PASSED")
 

@@ -1,26 +1,29 @@
 //! `abci-simplex`: run Commonware simplex consensus in front of an ABCI application.
 //!
 //! ```text
-//!  +-------------------- abci-simplex (Rust) --------------------+        +---- simd (Go) ----+
-//!  | orchestrator: one simplex engine per epoch (votes/certs)     |        |                   |
-//!  |        |                                                     |  ABCI  |                   |
-//!  | marshal (blocks, backfill) --finalized--> Finalizer --------------->  |  Cosmos SDK app   |
-//!  |   App (propose/verify)                                       | socket |  (--with-comet=   |
-//!  |        \______ commonware-abci Driver (mempool, index, RPC) -------->  |   false)          |
-//!  +--------------------------------------------------------------+        +-------------------+
+//!  +---------------------------- abci-simplex (Rust) ----------------------------+     +- simd (Go) -+
+//!  | orchestrator: one stake-weighted simplex engine per epoch (votes/certs)     |     |             |
+//!  | marshal (blocks, backfill) --finalized--> Executor ----------------------------ABCI->  Cosmos SDK |
+//!  | App (propose/verify: txs, attestation, evidence, registry, next config)      |     |  app        |
+//!  | sync (snapshots, blocks) | registry + mempool gossip | CometBFT-style RPC     |     |             |
+//!  +------------------------------------------------------------------------------+     +-------------+
 //! ```
 
 mod application;
 mod block;
+mod byzantine;
+mod config;
 mod epochs;
+mod evidence;
 mod mempool;
+mod sync;
 
-use application::{App, Executor, Finalizer};
+use application::{App, Executor, Finalizer, RegistryPool, RegistryState, Shared};
 use block::{Block, MAX_BLOCK_BYTES, MAX_TX_BYTES, MAX_TXS, MAX_VALIDATORS, Scheme};
-use clap::Parser;
-use commonware_abci::{Config as DriverConfig, Driver, Genesis, ValidatorKey, rpc};
+use clap::{Parser, Subcommand};
+use commonware_abci::{Config as DriverConfig, Driver, Genesis, NodeKey, ValidatorKey, rpc};
 use commonware_broadcast::buffered;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
     marshal::{
         self,
@@ -29,13 +32,13 @@ use commonware_consensus::{
         standard::{Inline, Standard},
     },
     simplex,
-    types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
+    types::{Epoch, Height, ViewDelta},
 };
 use commonware_cryptography::{
     ChaCha20Poly1305, Digested, Digestible, Signer as _, certificate::Verifier as _, ed25519,
     sha256,
 };
-use commonware_p2p::{authenticated::discovery, max_message_size};
+use commonware_p2p::{Manager as _, Recipients, authenticated::discovery, max_message_size};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Handle, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, tokio as cw_tokio,
@@ -46,15 +49,20 @@ use commonware_stream::{
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize, ordered::Set, union};
+use config::{Action, ChainConfig, RegistryTx, decode_hex_key, key_bytes, to_public};
 use epochs::{Epochs, Orchestrator, SimplexParams};
+use evidence::EvidencePool;
+use serde_json::{Value, json};
 use std::{
+    io::{Read as _, Write as _},
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_ABCI_SIMPLEX_";
 const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1024);
@@ -68,13 +76,58 @@ const RESOLVER: u64 = 2;
 const BROADCAST: u64 = 3;
 const BACKFILL: u64 = 4;
 const MEMPOOL: u64 = 5;
+const REGISTRY: u64 = 6;
+const SYNC: u64 = 7;
 
 #[derive(Parser, Debug)]
 #[command(
     about = "Commonware simplex consensus driving an ABCI application (e.g. a Cosmos SDK chain)"
 )]
-struct Args {
-    /// CometBFT-style home directory (reads config/genesis.json and config/priv_validator_key.json).
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run a node.
+    Start(StartArgs),
+    /// Print this node's p2p (node) key (hex), from config/node_key.json.
+    ShowNodeKey {
+        #[arg(long)]
+        home: PathBuf,
+    },
+    /// Print this node's consensus (validator) key (hex), from config/priv_validator_key.json.
+    ShowValidatorKey {
+        #[arg(long)]
+        home: PathBuf,
+    },
+    /// Submit a consensus registry transaction signed with this node's validator key.
+    Registry {
+        #[arg(long)]
+        home: PathBuf,
+        /// RPC endpoint of any node.
+        #[arg(long, default_value = "http://127.0.0.1:26657")]
+        node: String,
+        #[command(subcommand)]
+        action: RegistryCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RegistryCommand {
+    /// Bind this validator's consensus key to its node key (config/node_key.json).
+    BindNodeKey,
+    /// Allow a full node (hex node key) on the network. Requires being a current validator.
+    AddObserver { key: String },
+    /// Remove a full node. Requires being a current validator.
+    RemoveObserver { key: String },
+}
+
+#[derive(Parser, Debug)]
+struct StartArgs {
+    /// CometBFT-style home directory (config/genesis.json, config/priv_validator_key.json,
+    /// config/node_key.json).
     #[arg(long)]
     home: PathBuf,
     /// ABCI application address.
@@ -86,40 +139,178 @@ struct Args {
     /// P2P listen/dial address.
     #[arg(long, default_value = "127.0.0.1:3000")]
     p2p: SocketAddr,
-    /// Bootstrap peers as <hex ed25519 pubkey>@<ip:port> (comma separated).
+    /// Bootstrap peers as <hex node key>@<ip:port> (comma separated).
     #[arg(long, value_delimiter = ',')]
     bootstrappers: Vec<String>,
-    /// Keys (hex) of non-validator nodes allowed to connect and follow the chain (full nodes and
-    /// future validators). Must be configured consistently across the network.
-    #[arg(long, value_delimiter = ',')]
-    observers: Vec<String>,
     /// CometBFT-compatible RPC listen address.
     #[arg(long, default_value = "127.0.0.1:26657")]
     rpc: SocketAddr,
-    /// Minimum interval between blocks (ms).
-    #[arg(long, default_value_t = 1000)]
-    block_time_ms: u64,
-    /// Blocks per epoch. Validator-set changes take effect at epoch boundaries. Must be the same
-    /// on every node.
-    #[arg(long, default_value_t = 100)]
-    epoch_length: u64,
     /// Node name reported over RPC.
     #[arg(long, default_value = "abci-simplex")]
     moniker: String,
-    /// Print this node's ed25519 public key (hex) and exit.
+    /// State sync from a trusted block (`<height>:<hex block hash>`, e.g. from a trusted RPC's
+    /// `block` endpoint) instead of replaying from genesis. Requires an empty application and
+    /// peers serving snapshots (`snapshot-interval` = epoch length).
     #[arg(long)]
-    show_key: bool,
+    state_sync_trust: Option<String>,
 }
 
 fn decode_key(hex_key: &str) -> ed25519::PublicKey {
-    ed25519::PublicKey::decode(bytes::Bytes::from(
-        hex::decode(hex_key.trim()).expect("key must be hex"),
-    ))
-    .expect("invalid ed25519 public key")
+    to_public(&decode_hex_key(hex_key).expect("key must be 32 bytes of hex")).expect("invalid key")
+}
+
+fn private_key(seed: &[u8; 32]) -> ed25519::PrivateKey {
+    ed25519::PrivateKey::decode(bytes::Bytes::copy_from_slice(seed)).expect("invalid ed25519 seed")
 }
 
 fn main() {
-    let args = Args::parse();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::ShowNodeKey { home } => {
+            let k = NodeKey::load(&home.join("config/node_key.json")).expect("node key");
+            println!("{}", hex::encode(k.public_key));
+        }
+        Command::ShowValidatorKey { home } => {
+            let k = ValidatorKey::load(&home.join("config/priv_validator_key.json"))
+                .expect("validator key");
+            println!("{}", hex::encode(k.public_key));
+        }
+        Command::Registry { home, node, action } => {
+            if let Err(err) = registry_cli(&home, &node, action) {
+                eprintln!("error: {err:#}");
+                std::process::exit(1);
+            }
+        }
+        Command::Start(args) => start(args),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry CLI (tiny JSON-RPC client)
+// ---------------------------------------------------------------------------------------------
+
+fn rpc_call(node: &str, method: &str, params: Value) -> anyhow::Result<Value> {
+    let addr = node
+        .trim_start_matches("http://")
+        .trim_start_matches("tcp://")
+        .trim_end_matches('/');
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    write!(
+        stream,
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    let json_start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+    let v: Value = serde_json::from_str(resp[json_start..].trim())?;
+    if let Some(e) = v.get("error") {
+        anyhow::bail!("{method}: {e}");
+    }
+    Ok(v["result"].clone())
+}
+
+fn registry_cli(home: &Path, node: &str, action: RegistryCommand) -> anyhow::Result<()> {
+    let key = ValidatorKey::load(&home.join("config/priv_validator_key.json"))?;
+    let genesis = Genesis::load(&home.join("config/genesis.json"))?;
+    let signer = private_key(&key.seed);
+    let action = match action {
+        RegistryCommand::BindNodeKey => {
+            let nk = NodeKey::load(&home.join("config/node_key.json"))?;
+            Action::BindNodeKey(nk.public_key)
+        }
+        RegistryCommand::AddObserver { key } => Action::AddObserver(decode_hex_key(&key)?),
+        RegistryCommand::RemoveObserver { key } => Action::RemoveObserver(decode_hex_key(&key)?),
+    };
+    let reg = rpc_call(node, "simplex_registry", json!({}))?;
+    let nonce = reg["nonces"][hex::encode(key.public_key)]
+        .as_u64()
+        .unwrap_or(0)
+        + 1;
+    let tx = RegistryTx::sign(&genesis.chain_id, &signer, nonce, action);
+    let res = rpc_call(
+        node,
+        "simplex_submit",
+        json!({"tx": hex::encode(tx.encode())}),
+    )?;
+    println!("{}", json!({"id": res["id"], "nonce": nonce}));
+    Ok(())
+}
+
+/// Consensus-specific RPC methods.
+fn rpc_extension(shared: Shared) -> rpc::Extension {
+    Arc::new(move |method: String, params: Value| {
+        let shared = shared.clone();
+        Box::pin(async move {
+            match method.as_str() {
+                "simplex_submit" => {
+                    let res = (|| {
+                        let hex_tx = params
+                            .get("tx")
+                            .and_then(Value::as_str)
+                            .ok_or("missing tx")?;
+                        let raw = hex::decode(hex_tx.trim_start_matches("0x"))
+                            .map_err(|e| e.to_string())?;
+                        let tx = RegistryTx::decode(bytes::Bytes::from(raw))
+                            .map_err(|e| e.to_string())?;
+                        shared
+                            .registry_pool
+                            .add(&shared.chain_id(), tx, true)
+                            .map(|id| json!({"id": hex::encode(id)}))
+                    })();
+                    Some(res.map_err(|e: String| e))
+                }
+                "simplex_registry" => {
+                    let state = shared.registry.lock().unwrap().clone();
+                    let r = &state.registry;
+                    Some(Ok(json!({
+                        "height": state.height,
+                        "bindings": r.bindings.iter().map(|(c, n)| (hex::encode(c), json!(hex::encode(n)))).collect::<serde_json::Map<_, _>>(),
+                        "observers": r.observers.iter().map(hex::encode).collect::<Vec<_>>(),
+                        "nonces": r.nonces.iter().map(|(k, n)| (hex::encode(k), json!(n))).collect::<serde_json::Map<_, _>>(),
+                    })))
+                }
+                "simplex_epoch" => {
+                    let offset = shared.driver.genesis().initial_height - 1;
+                    let executed = (shared.driver.state().height - offset).max(0) as u64;
+                    let current = shared.epochs.epoch_of(Height::new(executed + 1));
+                    let epoch = params
+                        .get("epoch")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                        .map(Epoch::new)
+                        .unwrap_or(current);
+                    let Some(set) = shared.epochs.set(epoch) else {
+                        return Some(Err(format!("epoch {epoch} not known")));
+                    };
+                    let m = &set.members;
+                    Some(Ok(json!({
+                        "epoch": epoch.get(),
+                        "current_epoch": current.get(),
+                        "epoch_length": shared.epochs.chain.epoch_length,
+                        "first_height": shared.epochs.first(epoch).get() as i64 + offset,
+                        "last_height": shared.epochs.last(epoch).get() as i64 + offset,
+                        "total_power": m.total_power(),
+                        "validators": m.participants.iter().enumerate().map(|(i, node)| json!({
+                            "node_key": hex::encode(key_bytes(node)),
+                            "consensus_key": hex::encode(m.consensus[i]),
+                            "address": hex::encode_upper(commonware_abci::genesis::address(&m.consensus[i])),
+                            "power": m.powers[i],
+                        })).collect::<Vec<_>>(),
+                        "observers": m.observers.iter().map(|k| hex::encode(key_bytes(k))).collect::<Vec<_>>(),
+                    })))
+                }
+                _ => None,
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node
+// ---------------------------------------------------------------------------------------------
+
+fn start(args: StartArgs) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -128,31 +319,31 @@ fn main() {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
-    let key = ValidatorKey::load(&args.home.join("config/priv_validator_key.json"))
+    let vkey = ValidatorKey::load(&args.home.join("config/priv_validator_key.json"))
         .expect("failed to load validator key");
-    if args.show_key {
-        println!("{}", hex::encode(key.public_key));
-        return;
-    }
+    let nkey =
+        NodeKey::load(&args.home.join("config/node_key.json")).expect("failed to load node key");
     let genesis =
         Genesis::load(&args.home.join("config/genesis.json")).expect("failed to load genesis");
+    let chain = ChainConfig::from_genesis(&genesis).expect("invalid simplex genesis section");
     let data_dir = args
         .data_dir
         .clone()
         .unwrap_or_else(|| args.home.join("simplex"));
     std::fs::create_dir_all(&data_dir).expect("failed to create data dir");
 
-    let signer = ed25519::PrivateKey::decode(bytes::Bytes::copy_from_slice(&key.seed))
-        .expect("invalid ed25519 seed");
-    assert_eq!(
-        signer.public_key().as_ref(),
-        &key.public_key[..],
-        "priv_validator_key.json is inconsistent"
-    );
+    let consensus_key = private_key(&vkey.seed);
+    let node_key = private_key(&nkey.seed);
+    assert_eq!(consensus_key.public_key().as_ref(), &vkey.public_key[..]);
+    assert_eq!(node_key.public_key().as_ref(), &nkey.public_key[..]);
+    let equivocate = std::env::var("ABCI_SIMPLEX_TEST_EQUIVOCATE").is_ok_and(|v| v == "1");
     info!(
-        public_key = hex::encode(key.public_key),
+        consensus_key = hex::encode(vkey.public_key),
+        node_key = hex::encode(nkey.public_key),
         chain_id = genesis.chain_id,
-        "loaded node key"
+        epoch_length = chain.epoch_length,
+        block_time_ms = chain.block_time_ms,
+        "loaded keys"
     );
 
     let bootstrappers: Vec<_> = args
@@ -162,21 +353,24 @@ fn main() {
         .map(|s| {
             let (pk, addr) = s
                 .split_once('@')
-                .expect("bootstrapper must be <pubkey>@<addr>");
+                .expect("bootstrapper must be <node key>@<addr>");
             let addr = SocketAddr::from_str(addr).expect("bootstrapper address");
             (decode_key(pk), addr.into())
         })
-        .collect();
-    let observers = Set::from_iter_dedup(
-        args.observers
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| decode_key(s)),
-    );
+        .collect::<Vec<(ed25519::PublicKey, _)>>();
+    let trust = args.state_sync_trust.as_ref().map(|t| {
+        let (h, hash) = t
+            .split_once(':')
+            .expect("--state-sync-trust <height>:<hash>");
+        (
+            h.parse::<i64>().expect("trust height"),
+            decode_hex_key(hash).expect("trust hash"),
+        )
+    });
 
     let runtime_cfg = cw_tokio::Config::new().with_storage_directory(data_dir.join("storage"));
     let executor = cw_tokio::Runner::new(runtime_cfg);
-    executor.start(async move |context| {
+    executor.start(async move |mut context| {
         // ---- ABCI ---------------------------------------------------------------------------
         let driver = Driver::connect(DriverConfig {
             abci_addr: args.abci.clone(),
@@ -187,16 +381,39 @@ fn main() {
             max_tx_bytes: MAX_TX_BYTES,
             mempool_size: 10_000,
             connect_timeout: Duration::from_secs(60),
+            state_sync: trust.is_some(),
         })
         .await
         .expect("failed to connect to ABCI application");
+        let offset = genesis.initial_height - 1;
+
+        let namespace = union(NAMESPACE, genesis.chain_id.as_bytes());
+        let epochs = Epochs::new(
+            driver.clone(),
+            namespace.clone(),
+            consensus_key.clone(),
+            chain.clone(),
+        );
+        let shared = Shared {
+            driver: driver.clone(),
+            epochs: epochs.clone(),
+            evidence: EvidencePool::default(),
+            registry_pool: RegistryPool::default(),
+            registry: Arc::new(Mutex::new(RegistryState::load(&driver).unwrap_or_default())),
+        };
+        let synced_before = sync::saved_floor(&driver).is_some();
+        if !driver.awaiting_restore() && !synced_before {
+            application::init_genesis(&shared).expect("failed to initialize genesis epochs");
+        }
+
         {
             let driver = driver.clone();
             let cfg = rpc::Config {
                 listen: args.rpc,
                 moniker: args.moniker.clone(),
-                validator: Some(key.public_key),
+                validator: Some(vkey.public_key),
                 version: format!("commonware-abci-simplex/{}", env!("CARGO_PKG_VERSION")),
+                extension: Some(rpc_extension(shared.clone())),
             };
             tokio::spawn(async move {
                 if let Err(err) = rpc::serve(driver, cfg).await {
@@ -205,31 +422,15 @@ fn main() {
             });
         }
 
-        // ---- Epochs ---------------------------------------------------------------------------
-        let namespace = union(NAMESPACE, genesis.chain_id.as_bytes());
-        let epocher = FixedEpocher::new(NonZeroU64::new(args.epoch_length).expect("epoch length"));
-        let epochs = Epochs::new(
-            driver.clone(),
-            namespace.clone(),
-            signer.clone(),
-            epocher.clone(),
-        );
-        let offset = genesis.initial_height - 1;
-        let executed = Height::new((driver.state().height - offset).max(0) as u64);
-        // Every epoch whose boundary the app has executed (needed to verify old certificates).
-        let current = epochs.epoch_of(executed.next());
-        for e in 0..=current.get() {
-            epochs.ensure(Epoch::new(e)).expect("register epoch");
-        }
-
-        // ---- P2P ------------------------------------------------------------------------------
+        debug!("stage: p2p");
+        // ---- P2P (node key) -------------------------------------------------------------------
         let n = MAX_VALIDATORS as u32;
         let consensus_payload = simplex::max_payload_size::<Scheme, sha256::Digest>(n);
         let marshal_payload = marshal::max_payload_size::<Standard<Block>, Scheme>(n, &());
         let p2p_cfg = discovery::Config::local(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
-                    signer: signer.clone(),
+                    signer: node_key.clone(),
                     synchrony_bound: Duration::from_secs(5),
                     max_handshake_age: Duration::from_secs(10),
                     version: sake::Version::V1,
@@ -239,12 +440,13 @@ fn main() {
             &union(&namespace, b"_P2P"),
             args.p2p,
             args.p2p,
-            bootstrappers,
+            bootstrappers.clone(),
             NZUsize!(MAX_VALIDATORS + 64),
-            max_message_size([consensus_payload, marshal_payload]),
+            max_message_size([consensus_payload, marshal_payload, sync::MAX_CHUNK + 65_536]),
             MAILBOX_SIZE,
         );
-        let (mut network, oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
+        let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
+        debug!("stage: network created");
         let fast = Quota::per_second(NZU32!(1_000));
         let slow = Quota::per_second(NZU32!(100));
         let votes = network.register(VOTES, fast);
@@ -253,15 +455,49 @@ fn main() {
         let broadcast_net = network.register(BROADCAST, slow);
         let backfill_net = network.register(BACKFILL, slow);
         let mempool_net = network.register(MEMPOOL, fast);
+        let registry_net = network.register(REGISTRY, slow);
+        let sync_net = network.register(SYNC, fast);
         let network_handle = network.start();
+        debug!("stage: network started");
         mempool::start(driver.clone(), mempool_net);
+        start_registry_gossip(shared.clone(), registry_net);
+        debug!("stage: gossip started");
+        let marshal_cell: sync::MarshalCell = Arc::new(OnceLock::new());
+        let sync_client = sync::start(driver.clone(), marshal_cell.clone(), sync_net);
 
+        // ---- State sync -----------------------------------------------------------------------
+        let mut synced = None;
+        if driver.awaiting_restore() {
+            let (height, hash) = trust.expect("state sync requires a trust point");
+            let peers: Vec<_> = bootstrappers.iter().map(|(pk, _)| pk.clone()).collect();
+            assert!(!peers.is_empty(), "state sync requires --bootstrappers");
+            let _ = oracle.track(0, Set::from_iter_dedup(peers.clone()));
+            loop {
+                match sync::state_sync(&sync_client, &peers, &shared, &mut context, height, hash)
+                    .await
+                {
+                    Ok(s) => {
+                        synced = Some(s);
+                        break;
+                    }
+                    Err(err) => {
+                        if !driver.awaiting_restore() {
+                            panic!("state sync failed after restore started: {err:#}");
+                        }
+                        warn!(?err, "state sync attempt failed, retrying");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        }
+
+        debug!("stage: marshal");
         // ---- Block dissemination + backfill (marshal) -----------------------------------------
         let page_cache = CacheRef::new(NZU16!(16_384), NZUsize!(10_000));
         let (broadcast_engine, buffer) = buffered::Engine::new(
             context.child("broadcast"),
             buffered::Config {
-                public_key: signer.public_key(),
+                public_key: node_key.public_key(),
                 mailbox_size: MAILBOX_SIZE,
                 deque_size: 16,
                 priority: false,
@@ -276,7 +512,7 @@ fn main() {
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             marshal_resolver::Config {
-                public_key: signer.public_key(),
+                public_key: node_key.public_key(),
                 peer_provider: oracle.clone(),
                 blocker: oracle.clone(),
                 mailbox_size: MAILBOX_SIZE,
@@ -288,7 +524,7 @@ fn main() {
             backfill_net,
         );
 
-        info!("initializing archives");
+        debug!("stage: archives");
         let finalizations_by_height = prunable::Archive::init(
             context.child("finalizations_by_height"),
             archive_config(
@@ -308,16 +544,20 @@ fn main() {
 
         let genesis_block = Block::genesis(genesis.file_hash, driver.genesis_time_ms());
         let genesis_digest = genesis_block.digest();
-        let genesis_block = Digested::precomputed(genesis_block, genesis_digest);
+        let start_point = match sync::saved_floor(&driver) {
+            Some(floor) => marshal::Start::Floor(floor),
+            None => marshal::Start::Genesis(Digested::precomputed(genesis_block, genesis_digest)),
+        };
 
+        debug!("stage: marshal init");
         let (marshal_actor, marshal_mailbox, _floor) = MarshalActor::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
                 provider: epochs.clone(),
-                epocher: epocher.clone(),
-                start: marshal::Start::Genesis(genesis_block),
+                epocher: epochs.epocher().clone(),
+                start: start_point,
                 partition_prefix: "marshal".to_string(),
                 mailbox_size: MAILBOX_SIZE,
                 view_retention: ViewDelta::new(10),
@@ -333,40 +573,55 @@ fn main() {
             },
         )
         .await;
+        let _ = marshal_cell.set(marshal_mailbox.clone());
 
         // ---- Execution ------------------------------------------------------------------------
-        info!("marshal initialized");
+        debug!("stage: executor");
+        let executor = Executor::new(shared.clone());
+        if let Some(s) = synced {
+            info!(
+                from = s.snapshot_height.get() as i64 + offset + 1,
+                to = s
+                    .blocks
+                    .last()
+                    .map(|b| b.inner().height.get() as i64 + offset),
+                "state sync: executing blocks after the snapshot"
+            );
+            for b in &s.blocks {
+                executor
+                    .execute(b)
+                    .await
+                    .expect("failed to execute synced block");
+            }
+            info!(height = driver.state().height, "state sync complete");
+        }
         let (finalizer, finalized) = Finalizer::new();
         let marshal_handle = marshal_actor.start(finalizer, buffer, resolver);
-        let executor = Executor::new(driver.clone(), epochs.clone());
         // If the app lost state (e.g. restored from an older backup), catch it up from marshal's
         // archive before resuming consensus.
         executor
             .replay(&marshal_mailbox)
             .await
             .expect("failed to replay finalized blocks");
-        info!("replay complete");
+        debug!("stage: replayed");
         let executed = Height::new((driver.state().height - offset).max(0) as u64);
         let start_epoch = epochs.epoch_of(executed.next());
-        for e in 0..=start_epoch.get() {
-            epochs.ensure(Epoch::new(e)).expect("register epoch");
-        }
         let (enter_tx, enter_rx) = tokio::sync::mpsc::unbounded_channel();
         Finalizer::run(executor, finalized, enter_tx);
 
         // ---- Consensus ------------------------------------------------------------------------
+        let block_time = Duration::from_millis(chain.block_time_ms);
         let app = App::new(
-            driver.clone(),
+            shared.clone(),
             marshal_mailbox.clone(),
-            epochs.clone(),
-            Duration::from_millis(args.block_time_ms),
+            block_time,
             Duration::from_millis(500),
         );
         let inline = Inline::new(
             context.child("inline"),
             app,
             marshal_mailbox.clone(),
-            epocher.clone(),
+            epochs.epocher().clone(),
         );
         let orchestrator = Orchestrator {
             context: context.child("consensus"),
@@ -374,13 +629,14 @@ fn main() {
             oracle: oracle.clone(),
             marshal: marshal_mailbox.clone(),
             application: inline,
+            evidence: shared.evidence.clone(),
             params: SimplexParams {
-                block_time: Duration::from_millis(args.block_time_ms),
+                block_time,
                 mailbox_size: MAILBOX_SIZE,
                 io_buffer: IO_BUFFER,
                 page_cache,
+                equivocate,
             },
-            observers,
             genesis: genesis_digest,
         };
         let orchestrator_handle =
@@ -389,8 +645,6 @@ fn main() {
             p2p = %args.p2p,
             rpc = %args.rpc,
             epoch = %start_epoch,
-            epoch_length = args.epoch_length,
-            last_in_epoch = epocher.last(start_epoch).map(|h| h.get() as i64 + offset),
             "node started"
         );
 
@@ -403,6 +657,32 @@ fn main() {
         .await
         {
             error!(?err, "node task failed");
+        }
+    });
+}
+
+/// Gossip registry transactions submitted locally; admit those received from peers.
+fn start_registry_gossip<S, R>(shared: Shared, (mut sender, mut receiver): (S, R))
+where
+    S: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
+    R: commonware_p2p::Receiver<PublicKey = ed25519::PublicKey>,
+{
+    let mut local = shared.registry_pool.subscribe();
+    tokio::spawn(async move {
+        while let Ok(tx) = local.recv().await {
+            sender.send(Recipients::All, tx.encode(), false);
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((peer, msg)) = receiver.recv().await {
+            match RegistryTx::decode(bytes::Bytes::copy_from_slice(msg.as_ref())) {
+                Ok(tx) => {
+                    if let Err(err) = shared.registry_pool.add(&shared.chain_id(), tx, false) {
+                        tracing::debug!(?peer, err, "peer registry tx rejected");
+                    }
+                }
+                Err(err) => tracing::debug!(?peer, ?err, "invalid registry tx"),
+            }
         }
     });
 }

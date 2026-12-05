@@ -67,6 +67,9 @@ pub struct Config {
     pub mempool_size: usize,
     /// How long to wait for the ABCI application to become reachable.
     pub connect_timeout: Duration,
+    /// If the application has no state, skip `InitChain`: the caller restores a snapshot
+    /// (state sync) and then calls [`Driver::complete_restore`].
+    pub state_sync: bool,
 }
 
 /// A member of the application's validator set.
@@ -93,6 +96,22 @@ pub struct CommitVote {
     pub public_key: [u8; 32],
     pub power: i64,
     pub signed: bool,
+}
+
+/// Evidence of a validator misbehaving (passed to the app as ABCI `misbehavior`, e.g. so the
+/// Cosmos SDK's x/evidence slashes and tombstones it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Misbehavior {
+    /// Consensus public key of the offender.
+    pub public_key: [u8; 32],
+    /// Its voting power at the time of the infraction.
+    pub power: i64,
+    /// ABCI height of the infraction.
+    pub height: i64,
+    /// Time of the infraction (unix milliseconds).
+    pub time_ms: u64,
+    /// Total voting power of the validator set at the time of the infraction.
+    pub total_power: i64,
 }
 
 /// Committed chain state.
@@ -131,6 +150,8 @@ pub struct FinalizedBlock {
     /// Signers of an earlier block, as recorded *in this block* by consensus (so that every node
     /// passes identical `decided_last_commit` votes). Empty if the block carries none.
     pub last_commit: Vec<CommitVote>,
+    /// Misbehavior evidence committed by this block (duplicate votes).
+    pub misbehavior: Vec<Misbehavior>,
 }
 
 #[derive(Default)]
@@ -143,7 +164,10 @@ struct Inner {
     consensus: Client,
     mempool_conn: Client,
     query_conn: Client,
+    snapshot_conn: Client,
     config: Config,
+    /// Set while the app is empty and waiting for a snapshot restore (state sync).
+    awaiting_restore: std::sync::atomic::AtomicBool,
     validators: RwLock<Vec<Validator>>,
     max_block_bytes: RwLock<usize>,
     state: watch::Sender<ChainState>,
@@ -175,6 +199,7 @@ impl Driver {
         let consensus = Client::connect("consensus", &config.abci_addr, t).await?;
         let mempool_conn = Client::connect("mempool", &config.abci_addr, t).await?;
         let query_conn = Client::connect("query", &config.abci_addr, t).await?;
+        let snapshot_conn = Client::connect("snapshot", &config.abci_addr, t).await?;
         std::fs::create_dir_all(&config.data_dir)?;
 
         let info = consensus
@@ -206,7 +231,17 @@ impl Driver {
         }
 
         let genesis_height = (genesis.initial_height - 1) as u64;
-        let (state, validators) = if info.last_block_height == 0 {
+        let awaiting_restore = info.last_block_height == 0 && config.state_sync;
+        let (state, validators) = if awaiting_restore {
+            info!("application is empty: waiting for a state-sync snapshot (InitChain skipped)");
+            let state = ChainState {
+                height: genesis.initial_height - 1,
+                app_hash: Bytes::new(),
+                block_hash: [0; 32],
+                time_ms: 0,
+            };
+            (state, Vec::new())
+        } else if info.last_block_height == 0 {
             let req = genesis.init_chain_request();
             let res = consensus
                 .init_chain(req.clone())
@@ -268,6 +303,8 @@ impl Driver {
                 consensus,
                 mempool_conn,
                 query_conn,
+                snapshot_conn,
+                awaiting_restore: std::sync::atomic::AtomicBool::new(awaiting_restore),
                 validators: RwLock::new(validators),
                 max_block_bytes: RwLock::new(max_block_bytes),
                 state: state_tx,
@@ -327,6 +364,16 @@ impl Driver {
         &self.inner.store
     }
 
+    /// Consensus-engine metadata persisted next to the block index (e.g. epoch configurations).
+    pub fn get_meta(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.store.get_meta(key)
+    }
+
+    /// Persist consensus-engine metadata.
+    pub fn put_meta(&self, key: &str, value: &[u8]) -> anyhow::Result<()> {
+        self.inner.store.put_meta(key, value)
+    }
+
     pub fn state(&self) -> ChainState {
         self.inner.state.borrow().clone()
     }
@@ -384,6 +431,22 @@ impl Driver {
         self.wait_for_height(ctx.height - 1, wait).await;
         let guard = self.inner.exec_lock.lock().await;
         self.is_at_parent(ctx).then_some(guard)
+    }
+
+    fn misbehavior(evidence: &[Misbehavior]) -> Vec<pb::Misbehavior> {
+        evidence
+            .iter()
+            .map(|m| pb::Misbehavior {
+                r#type: pb::MisbehaviorType::DuplicateVote as i32,
+                validator: Some(pb::Validator {
+                    address: Bytes::copy_from_slice(&address(&m.public_key)),
+                    power: m.power,
+                }),
+                height: m.height,
+                time: Some(ms_to_timestamp(m.time_ms)),
+                total_voting_power: m.total_power,
+            })
+            .collect()
     }
 
     fn commit_info(votes: &[CommitVote]) -> pb::CommitInfo {
@@ -480,7 +543,7 @@ impl Driver {
         let Some(_guard) = self.lock_at_parent(ctx, wait).await else {
             return Ok(None);
         };
-        self.process_proposal_locked(ctx, txs, last_commit)
+        self.process_proposal_locked(ctx, txs, last_commit, &[])
             .await
             .map(Some)
     }
@@ -490,13 +553,14 @@ impl Driver {
         ctx: &ProposalContext,
         txs: &[Bytes],
         last_commit: &[CommitVote],
+        misbehavior: &[Misbehavior],
     ) -> anyhow::Result<bool> {
         let req = pb::RequestProcessProposal {
             txs: txs.to_vec(),
             // Must be identical to what `finalize` sends: the SDK's optimistic execution runs
             // the block with the ProcessProposal request and reuses the result in FinalizeBlock.
             proposed_last_commit: Some(Self::commit_info(last_commit)),
-            misbehavior: vec![],
+            misbehavior: Self::misbehavior(misbehavior),
             hash: Bytes::copy_from_slice(&ctx.hash.unwrap_or_default()),
             height: ctx.height,
             time: Some(ms_to_timestamp(ctx.time_ms)),
@@ -518,6 +582,10 @@ impl Driver {
     /// deliver finalized blocks more than once, e.g. after a restart).
     pub async fn finalize(&self, block: FinalizedBlock) -> anyhow::Result<()> {
         let _guard = self.inner.exec_lock.lock().await;
+        anyhow::ensure!(
+            !self.awaiting_restore(),
+            "cannot execute blocks before the state-sync snapshot is restored"
+        );
         let prev = self.state();
         if block.height <= prev.height {
             debug!(height = block.height, "block already executed");
@@ -541,7 +609,7 @@ impl Driver {
             hash: Some(block.hash),
         };
         let accepted = self
-            .process_proposal_locked(&ctx, &block.txs, &block.last_commit)
+            .process_proposal_locked(&ctx, &block.txs, &block.last_commit, &block.misbehavior)
             .await
             .with_context(|| format!("ProcessProposal at height {}", block.height))?;
         let txs = if accepted {
@@ -559,7 +627,7 @@ impl Driver {
         let req = pb::RequestFinalizeBlock {
             txs: txs.clone(),
             decided_last_commit: Some(last_commit.clone()),
-            misbehavior: vec![],
+            misbehavior: Self::misbehavior(&block.misbehavior),
             hash: Bytes::copy_from_slice(&block.hash),
             height: block.height,
             time: Some(ms_to_timestamp(block.time_ms)),
@@ -606,6 +674,14 @@ impl Driver {
             *m = self.inner.config.max_block_bytes.min(p.max_bytes as usize);
         }
 
+        for m in &block.misbehavior {
+            warn!(
+                height = block.height,
+                validator = hex::encode_upper(address(&m.public_key)),
+                infraction_height = m.height,
+                "submitted duplicate-vote evidence to the application"
+            );
+        }
         let failed = result.tx_results.iter().filter(|r| r.code != 0).count();
         let app_hash = result.app_hash.clone();
         let record = BlockRecord {
@@ -659,6 +735,132 @@ impl Driver {
         // Drop every tx of the finalized block from the mempool, even if the block was rejected.
         self.update_mempool(&mut mempool, &block.txs).await;
         Ok(())
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // State sync (ABCI snapshots)
+    // ----------------------------------------------------------------------------------------
+
+    /// Whether the app is empty and waiting for [`Self::complete_restore`].
+    pub fn awaiting_restore(&self) -> bool {
+        self.inner
+            .awaiting_restore
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Snapshots the application can serve to peers.
+    pub async fn list_snapshots(&self) -> anyhow::Result<Vec<pb::Snapshot>> {
+        Ok(self.inner.snapshot_conn.list_snapshots().await?.snapshots)
+    }
+
+    /// One chunk of a local snapshot (served to peers).
+    pub async fn load_snapshot_chunk(
+        &self,
+        height: u64,
+        format: u32,
+        chunk: u32,
+    ) -> anyhow::Result<Bytes> {
+        Ok(self
+            .inner
+            .snapshot_conn
+            .load_snapshot_chunk(pb::RequestLoadSnapshotChunk {
+                height,
+                format,
+                chunk,
+            })
+            .await?
+            .chunk)
+    }
+
+    /// Offer a snapshot to the (empty) application. Returns the ABCI `OfferSnapshot` result
+    /// (`1` = ACCEPT).
+    pub async fn offer_snapshot(
+        &self,
+        snapshot: pb::Snapshot,
+        app_hash: Bytes,
+    ) -> anyhow::Result<i32> {
+        anyhow::ensure!(self.awaiting_restore(), "application already has state");
+        Ok(self
+            .inner
+            .snapshot_conn
+            .offer_snapshot(pb::RequestOfferSnapshot {
+                snapshot: Some(snapshot),
+                app_hash,
+            })
+            .await?
+            .result)
+    }
+
+    /// Apply one snapshot chunk.
+    pub async fn apply_snapshot_chunk(
+        &self,
+        index: u32,
+        chunk: Bytes,
+        sender: String,
+    ) -> anyhow::Result<pb::ResponseApplySnapshotChunk> {
+        self.inner
+            .snapshot_conn
+            .apply_snapshot_chunk(pb::RequestApplySnapshotChunk {
+                index,
+                chunk,
+                sender,
+            })
+            .await
+    }
+
+    /// Finish a state-sync restore: check that the app reports `height`, and initialize the
+    /// driver's view of the chain at that block (validator set as committed by consensus).
+    /// Returns the restored app hash.
+    pub async fn complete_restore(
+        &self,
+        height: i64,
+        block_hash: [u8; 32],
+        parent_hash: [u8; 32],
+        time_ms: u64,
+        proposer: [u8; 32],
+        validators: Vec<Validator>,
+    ) -> anyhow::Result<Bytes> {
+        let _guard = self.inner.exec_lock.lock().await;
+        let info = self.info().await?;
+        anyhow::ensure!(
+            info.last_block_height == height,
+            "restored app is at height {} (expected {height})",
+            info.last_block_height
+        );
+        let mut validators = validators;
+        validators.sort_by_key(|v| v.public_key);
+        let record = BlockRecord {
+            height,
+            hash: Bytes::copy_from_slice(&block_hash),
+            parent_hash: Bytes::copy_from_slice(&parent_hash),
+            time_ms,
+            proposer: Bytes::copy_from_slice(&proposer),
+            txs: Vec::new(),
+            result: None,
+            app_hash: info.last_block_app_hash.clone(),
+            rejected: false,
+            last_commit: None,
+        };
+        self.inner
+            .store
+            .put_block(&record, Some(&validators))
+            .context("writing restored block")?;
+        *self.inner.validators.write().unwrap() = validators;
+        self.inner.state.send_replace(ChainState {
+            height,
+            app_hash: info.last_block_app_hash.clone(),
+            block_hash,
+            time_ms,
+        });
+        self.inner
+            .awaiting_restore
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        info!(
+            height,
+            app_hash = hex::encode_upper(&info.last_block_app_hash),
+            "state sync: snapshot restored"
+        );
+        Ok(info.last_block_app_hash)
     }
 
     // ----------------------------------------------------------------------------------------

@@ -1,37 +1,40 @@
-//! Epochs: dynamic validator sets for simplex.
+//! Epochs: dynamic, stake-weighted validator sets for simplex.
 //!
-//! Simplex runs over a fixed participant set, so validator-set changes coming from the
-//! application (`FinalizeBlock.validator_updates`, e.g. x/staking) are applied at epoch
-//! boundaries:
+//! Heights are split into fixed-length epochs (`simplex.epoch_length` in genesis). Epoch `e` covers
+//! heights `[e * len, (e + 1) * len - 1]`.
 //!
-//! - Heights are split into fixed-length epochs ([`FixedEpocher`]).
-//! - The participants of epoch `e + 1` are the app's validator set *after executing the last
-//!   block of epoch `e`* ([`Driver::validators_at`]). Every node derives the same set because it
-//!   executes the same blocks.
-//! - The [`Orchestrator`] runs one simplex engine per epoch (each on its own p2p sub-channel). When
-//!   the finalizer has executed an epoch's last block, it asks the orchestrator to enter the next
-//!   epoch; the old engine is stopped and the new one starts from the boundary block.
-//! - Nodes that are not in an epoch's set run that epoch's engine with a verifier-only scheme:
-//!   they follow certificates and blocks (full nodes), and start signing as soon as they enter an
-//!   epoch that includes them.
-//!
-//! Simplex weighs participants equally; the app's voting power is used for membership (power > 0)
-//! and is passed back to the app in `decided_last_commit`.
+//! - The configuration of epoch `e + 1` ([`EpochConfig`]: app validator set with voting power +
+//!   consensus registry) is taken from the state *after executing the first block of epoch `e`*
+//!   (`e * len`; genesis for `e = 0`). It is deterministic, and the last block of epoch `e` must
+//!   commit to it (validators check it before voting). Snapshot heights (`snapshot-interval =
+//!   epoch_length`) coincide with these heights, so a state-synced node knows the exact validator
+//!   set and registry of the snapshot from the committed configuration.
+//! - Each epoch runs its own simplex engine ([`Orchestrator`]) on per-epoch p2p sub-channels.
+//!   Participants are identified by their **node (p2p) keys** and sign with their **consensus
+//!   keys**; certificates need more than 2/3 of the **stake** (vendored Commonware patch), and
+//!   leaders are elected proportionally to stake ([`Weighted`]).
+//! - Observers (full nodes) come from the committed registry and are tracked as secondary peers.
 
-use crate::block::{Block, Scheme};
+use crate::{
+    block::{Block, Scheme},
+    byzantine,
+    config::{ChainConfig, EpochConfig, Members, Registry, key_bytes},
+    evidence::EvidencePool,
+};
 use commonware_abci::Driver;
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
-    CertifiableAutomaton, Relay, Reporter,
+    CertifiableAutomaton, Relay, Reporter, Reporters,
     marshal::{core::Mailbox as MarshalMailbox, standard::Standard},
     simplex::{
         self, ForwardPolicy, Plan, SkipPolicy,
-        elector::RoundRobin,
+        elector::{self, Elector, Scheduled, Terms},
         types::{Activity, Context},
     },
-    types::{Epoch, Epocher, FixedEpocher, Height, ViewDelta},
+    types::{Epoch, Epocher, FixedEpocher, Height, Participant, Round, ViewDelta},
 };
 use commonware_cryptography::{
-    Digestible as _, Sha256,
+    Digestible as _, Signer as _,
     certificate::{Provider, Scoped},
     ed25519,
     sha256::Digest,
@@ -48,19 +51,23 @@ use commonware_utils::{NZDuration, ordered::Set, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{
     collections::HashMap,
+    num::NonZeroU64,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Participants of one epoch.
 #[derive(Debug)]
 pub struct EpochSet {
-    /// Sorted participant keys (simplex participant order).
-    pub participants: Set<ed25519::PublicKey>,
-    /// App voting power, aligned with `participants`.
-    pub powers: Vec<i64>,
+    pub members: Members,
+}
+
+impl EpochSet {
+    pub fn is_validator(&self, consensus: &[u8; 32]) -> bool {
+        self.members.consensus.contains(consensus)
+    }
 }
 
 struct EpochEntry {
@@ -68,15 +75,29 @@ struct EpochEntry {
     set: Arc<EpochSet>,
 }
 
-/// Registry of per-epoch participant sets and signing schemes. Implements the certificate
-/// [`Provider`] used by marshal (and by attestation verification).
+fn config_key(epoch: Epoch) -> String {
+    format!("simplex/epoch/{}", epoch.get())
+}
+
+fn boundary_key(epoch: Epoch) -> String {
+    format!("simplex/boundary/{}", epoch.get())
+}
+
+fn registry_at_key(epoch: Epoch) -> String {
+    format!("simplex/registry_at/{}", epoch.get())
+}
+
+/// Registry of per-epoch configurations and signing schemes. Implements the certificate
+/// [`Provider`] used by marshal (and by attestation/evidence verification).
 #[derive(Clone)]
 pub struct Epochs {
     inner: Arc<Mutex<HashMap<Epoch, EpochEntry>>>,
     driver: Driver,
     namespace: Arc<Vec<u8>>,
+    /// Consensus (validator) key.
     signer: ed25519::PrivateKey,
     epocher: FixedEpocher,
+    pub chain: ChainConfig,
     offset: i64,
 }
 
@@ -85,15 +106,17 @@ impl Epochs {
         driver: Driver,
         namespace: Vec<u8>,
         signer: ed25519::PrivateKey,
-        epocher: FixedEpocher,
+        chain: ChainConfig,
     ) -> Self {
         let offset = driver.genesis().initial_height - 1;
+        let epocher = FixedEpocher::new(NonZeroU64::new(chain.epoch_length).expect("epoch length"));
         Self {
             inner: Default::default(),
             driver,
             namespace: Arc::new(namespace),
             signer,
             epocher,
+            chain,
             offset,
         }
     }
@@ -102,12 +125,13 @@ impl Epochs {
         &self.epocher
     }
 
-    /// Consensus height whose post-state defines the participants of `epoch`.
-    pub fn boundary(&self, epoch: Epoch) -> Height {
-        match epoch.previous() {
-            None => Height::zero(),
-            Some(prev) => self.epocher.last(prev).expect("epoch covered"),
-        }
+    pub fn abci(&self, h: Height) -> i64 {
+        self.offset + h.get() as i64
+    }
+
+    /// Our consensus key.
+    pub fn me(&self) -> [u8; 32] {
+        key_bytes(&self.signer.public_key())
     }
 
     pub fn epoch_of(&self, height: Height) -> Epoch {
@@ -117,52 +141,92 @@ impl Epochs {
             .epoch()
     }
 
-    /// Register `epoch` (idempotent). Fails if the app has not executed the epoch's boundary yet.
+    pub fn first(&self, epoch: Epoch) -> Height {
+        self.epocher.first(epoch).expect("epoch covered")
+    }
+
+    pub fn last(&self, epoch: Epoch) -> Height {
+        self.epocher.last(epoch).expect("epoch covered")
+    }
+
+    /// Height whose post-state defines the configuration of `epoch + 1`.
+    pub fn config_height(&self, epoch: Epoch) -> Height {
+        self.first(epoch)
+    }
+
+    // -- persistence --------------------------------------------------------------------------
+
+    pub fn store_config(&self, epoch: Epoch, config: &EpochConfig) -> anyhow::Result<()> {
+        self.driver.put_meta(&config_key(epoch), &config.encode())
+    }
+
+    /// Registry snapshot taken at `config_height(epoch)` (input of `config(epoch + 1)`).
+    pub fn store_registry_at(&self, epoch: Epoch, registry: &Registry) -> anyhow::Result<()> {
+        self.driver
+            .put_meta(&registry_at_key(epoch), &registry.encode())
+    }
+
+    /// Digest of the last block of `epoch - 1` (the root of `epoch`).
+    pub fn store_boundary(&self, epoch: Epoch, digest: Digest) -> anyhow::Result<()> {
+        self.driver.put_meta(&boundary_key(epoch), digest.as_ref())
+    }
+
+    pub fn boundary_digest(&self, epoch: Epoch) -> Option<Digest> {
+        let b = self.driver.get_meta(&boundary_key(epoch))?;
+        Digest::decode(bytes::Bytes::from(b)).ok()
+    }
+
+    /// Configuration of `epoch`: stored, or computed from the state at
+    /// `config_height(epoch - 1)` if that height has been executed.
+    pub fn config(&self, epoch: Epoch) -> Option<EpochConfig> {
+        if let Some(b) = self.driver.get_meta(&config_key(epoch)) {
+            return EpochConfig::decode(bytes::Bytes::from(b)).ok();
+        }
+        let prev = epoch.previous()?;
+        let height = self.abci(self.config_height(prev));
+        if self.driver.state().height < height || self.driver.awaiting_restore() {
+            return None;
+        }
+        let registry = Registry::decode(bytes::Bytes::from(
+            self.driver.get_meta(&registry_at_key(prev))?,
+        ))
+        .ok()?;
+        let validators = self.driver.validators_at(height).ok()?;
+        let config = EpochConfig::new(&validators, registry);
+        if let Err(err) = self.store_config(epoch, &config) {
+            warn!(?err, "failed to persist epoch config");
+        }
+        Some(config)
+    }
+
+    /// Register `epoch` (idempotent). Fails if its configuration is not known yet.
     pub fn ensure(&self, epoch: Epoch) -> anyhow::Result<Arc<EpochSet>> {
         if let Some(e) = self.inner.lock().unwrap().get(&epoch) {
             return Ok(e.set.clone());
         }
-        let boundary = self.offset + self.boundary(epoch).get() as i64;
-        let executed = self.driver.state().height;
-        anyhow::ensure!(
-            executed >= boundary,
-            "epoch {epoch} boundary (height {boundary}) not executed yet (app at {executed})"
-        );
-        let mut vals = self.driver.validators_at(boundary)?;
-        vals.retain(|v| v.power > 0);
-        let mut pairs: Vec<(ed25519::PublicKey, i64)> = vals
+        let config = self
+            .config(epoch)
+            .ok_or_else(|| anyhow::anyhow!("configuration of epoch {epoch} not known yet"))?;
+        let members = config.members()?;
+        let signing_keys = members
+            .consensus
             .iter()
-            .map(|v| {
-                use commonware_codec::DecodeExt as _;
-                let pk = ed25519::PublicKey::decode(bytes::Bytes::copy_from_slice(&v.public_key))
-                    .map_err(|e| anyhow::anyhow!("invalid validator key: {e:?}"))?;
-                Ok((pk, v.power))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        anyhow::ensure!(!pairs.is_empty(), "empty validator set for epoch {epoch}");
-        let participants = Set::from_iter_dedup(pairs.iter().map(|(pk, _)| pk.clone()));
-        let powers = participants
-            .iter()
-            .map(|pk| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| k == pk)
-                    .map(|(_, p)| *p)
-                    .unwrap_or(0)
-            })
-            .collect();
-        let scheme = Scheme::signer(&self.namespace, participants.clone(), self.signer.clone())
-            .unwrap_or_else(|| Scheme::verifier(&self.namespace, participants.clone()));
-        let set = Arc::new(EpochSet {
-            participants,
-            powers,
-        });
+            .map(crate::config::to_public)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let scheme = Scheme::with_signing_keys(
+            &self.namespace,
+            members.participants.clone(),
+            signing_keys,
+            Some(self.signer.clone()),
+        )
+        .with_weights(members.powers.clone());
+        let set = Arc::new(EpochSet { members });
         info!(
             %epoch,
-            boundary,
-            participants = set.participants.len(),
-            member = self.is_member(&set),
+            participants = set.members.participants.len(),
+            total_power = set.members.total_power(),
+            observers = set.members.observers.len(),
+            member = set.is_validator(&self.me()),
             "registered epoch"
         );
         self.inner.lock().unwrap().insert(
@@ -175,11 +239,8 @@ impl Epochs {
         Ok(set)
     }
 
-    fn is_member(&self, set: &EpochSet) -> bool {
-        use commonware_cryptography::Signer as _;
-        set.participants
-            .position(&self.signer.public_key())
-            .is_some()
+    pub fn set(&self, epoch: Epoch) -> Option<Arc<EpochSet>> {
+        self.ensure(epoch).ok()
     }
 }
 
@@ -188,14 +249,14 @@ impl Provider for Epochs {
     type Scheme = Scheme;
 
     fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(&scope)
-            .map(|e| Scoped::scheme(e.scheme.clone()))
+        self.scheme(scope).map(Scoped::scheme)
     }
 
     fn scheme(&self, scope: Epoch) -> Option<Arc<Scheme>> {
+        if let Some(e) = self.inner.lock().unwrap().get(&scope) {
+            return Some(e.scheme.clone());
+        }
+        self.ensure(scope).ok()?;
         self.inner
             .lock()
             .unwrap()
@@ -204,6 +265,90 @@ impl Provider for Epochs {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Stake-weighted leader election
+// ---------------------------------------------------------------------------------------------
+
+/// Leader election proportional to stake (smooth weighted round robin, like CometBFT's proposer
+/// priority), deterministic per (epoch, view).
+#[derive(Clone)]
+pub struct Weighted {
+    pub weights: Vec<u64>,
+}
+
+#[derive(Clone)]
+pub struct WeightedElector {
+    schedule: Arc<Vec<Participant>>,
+}
+
+/// Maximum schedule length (weights are scaled down proportionally above this).
+const MAX_SCHEDULE: u64 = 1000;
+
+impl Weighted {
+    pub fn schedule(weights: &[u64]) -> Vec<Participant> {
+        let total: u64 = weights.iter().sum();
+        let scaled: Vec<i64> = weights
+            .iter()
+            .map(|w| {
+                if total > MAX_SCHEDULE {
+                    ((*w as u128 * MAX_SCHEDULE as u128 / total as u128) as i64).max(1)
+                } else {
+                    *w as i64
+                }
+            })
+            .collect();
+        let sum: i64 = scaled.iter().sum();
+        let mut current = vec![0i64; scaled.len()];
+        let mut schedule = Vec::with_capacity(sum as usize);
+        for _ in 0..sum {
+            for (c, w) in current.iter_mut().zip(&scaled) {
+                *c += w;
+            }
+            let (best, _) = current
+                .iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| a.cmp(b).then(ib.cmp(ia)))
+                .expect("non-empty");
+            current[best] -= sum;
+            schedule.push(Participant::from_usize(best));
+        }
+        schedule
+    }
+}
+
+impl elector::Config<Scheme> for Weighted {
+    type Elector = WeightedElector;
+
+    fn build(self, participants: &Set<ed25519::PublicKey>) -> WeightedElector {
+        assert_eq!(
+            participants.len(),
+            self.weights.len(),
+            "one weight per participant"
+        );
+        WeightedElector {
+            schedule: Arc::new(Self::schedule(&self.weights)),
+        }
+    }
+}
+
+impl Elector<Scheme> for WeightedElector {
+    type Mode = Scheduled;
+
+    fn terms(&self) -> Terms {
+        Terms::rotating()
+    }
+
+    fn elect(&self, round: Round, _: ()) -> Participant {
+        let view = round.view().get();
+        let idx = round.epoch().get().wrapping_add(view) % self.schedule.len() as u64;
+        self.schedule[idx as usize]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------------------------------
+
 /// Simplex timing parameters shared by every epoch's engine.
 #[derive(Clone)]
 pub struct SimplexParams {
@@ -211,6 +356,8 @@ pub struct SimplexParams {
     pub mailbox_size: std::num::NonZeroUsize,
     pub io_buffer: std::num::NonZeroUsize,
     pub page_cache: CacheRef,
+    /// TEST ONLY: sign a conflicting notarize for every notarize we send.
+    pub equivocate: bool,
 }
 
 /// Requests to the orchestrator.
@@ -223,9 +370,8 @@ pub struct Orchestrator<E, O, A> {
     pub oracle: O,
     pub marshal: MarshalMailbox<Scheme, Standard<Block>>,
     pub application: A,
+    pub evidence: EvidencePool,
     pub params: SimplexParams,
-    /// Non-validator peers (full nodes / future validators) tracked as secondary peers.
-    pub observers: Set<ed25519::PublicKey>,
     pub genesis: Digest,
 }
 
@@ -267,14 +413,16 @@ where
             let (mux, mut resolver_mux) = Muxer::new(ctx.child("resolver_mux"), resolver.0, resolver.1);
             mux.start();
 
-            let mut active = match self
-                .enter(start, &mut vote_mux, &mut cert_mux, &mut resolver_mux)
-                .await
-            {
-                Ok(a) => a,
-                Err(err) => {
-                    error!(?err, %start, "failed to enter start epoch");
-                    return;
+            let mut active = loop {
+                match self
+                    .enter(start, &mut vote_mux, &mut cert_mux, &mut resolver_mux)
+                    .await
+                {
+                    Ok(a) => break a,
+                    Err(err) => {
+                        warn!(?err, %start, "cannot enter start epoch yet, retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
             };
             loop {
@@ -320,7 +468,7 @@ where
         if theirs <= ours {
             return;
         }
-        let last = self.epochs.epocher().last(ours).expect("epoch covered");
+        let last = self.epochs.last(ours);
         debug!(%ours, %theirs, ?from, %last, "peer is ahead, fetching epoch boundary");
         self.marshal.hint_finalized(last, NonEmptyVec::new(from));
     }
@@ -342,31 +490,40 @@ where
             .expect("ensured epoch has a scheme");
         let _ = self.oracle.track(
             epoch.get(),
-            TrackedPeers::new(set.participants.clone(), self.observers.clone()),
+            TrackedPeers::new(
+                set.members.participants.clone(),
+                set.members.observers.clone(),
+            ),
         );
 
         // The epoch's root is the last block of the previous epoch (or genesis).
-        let boundary = self.epochs.boundary(epoch);
-        let floor = if boundary.is_zero() {
-            self.genesis
-        } else {
-            self.marshal
-                .get_block(boundary)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("boundary block {boundary} unavailable"))?
-                .digest()
+        let floor = match epoch.previous() {
+            None => self.genesis,
+            Some(prev) => match self.epochs.boundary_digest(epoch) {
+                Some(d) => d,
+                None => self
+                    .marshal
+                    .get_block(self.epochs.last(prev))
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("boundary block of epoch {epoch} unavailable"))?
+                    .digest(),
+            },
         };
 
         let block_time = self.params.block_time;
+        let reporter: Reporters<A, EvidencePool> =
+            Reporters::from((Some(self.application.clone()), Some(self.evidence.clone())));
         let engine = simplex::Engine::new(
             self.context.child("simplex").with_attribute("epoch", epoch),
             simplex::Config {
                 scheme: scheme.as_ref().clone(),
-                elector: RoundRobin::<Sha256>::default(),
+                elector: Weighted {
+                    weights: set.members.powers.clone(),
+                },
                 blocker: self.oracle.clone(),
                 automaton: self.application.clone(),
                 relay: self.application.clone(),
-                reporter: self.application.clone(),
+                reporter,
                 strategy: Sequential,
                 partition: format!("simplex-{epoch}"),
                 mailbox_size: self.params.mailbox_size,
@@ -386,23 +543,33 @@ where
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 forward: ForwardPolicy::Disabled,
-                track_historical_votes: false,
+                // Keep full votes after certification so late conflicting votes become
+                // provable evidence (bounded by `view_retention`).
+                track_historical_votes: true,
             },
         );
         let vote = votes.register(epoch.get()).await?;
         let cert = certificates.register(epoch.get()).await?;
         let res = resolver.register(epoch.get()).await?;
-        let handle = engine.start(vote, cert, res);
+        let signer = set.is_validator(&self.epochs.me());
+        let handle = if self.params.equivocate && signer {
+            warn!(%epoch, "TEST MODE: equivocating (signing conflicting notarizes)");
+            let (s, r) = vote;
+            engine.start(
+                (byzantine::Equivocator::new(s, scheme.clone()), r),
+                cert,
+                res,
+            )
+        } else {
+            engine.start(vote, cert, res)
+        };
         info!(
             %epoch,
-            participants = set.participants.len(),
-            signer = self.epochs_member(&set),
+            participants = set.members.participants.len(),
+            power = set.members.total_power(),
+            signer,
             "entered epoch"
         );
         Ok((epoch, handle))
-    }
-
-    fn epochs_member(&self, set: &EpochSet) -> bool {
-        self.epochs.is_member(set)
     }
 }

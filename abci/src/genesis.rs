@@ -189,6 +189,13 @@ impl Genesis {
         })
     }
 
+    /// A top-level section of the genesis file that the application ignores (e.g. `"simplex"`),
+    /// used to carry consensus-engine parameters that must be identical on every node.
+    pub fn section(&self, key: &str) -> Option<Value> {
+        let v: Value = serde_json::from_slice(&self.raw).ok()?;
+        v.get(key).cloned()
+    }
+
     pub fn init_chain_request(&self) -> pb::RequestInitChain {
         pb::RequestInitChain {
             time: Some(timestamp(self.genesis_time)),
@@ -236,6 +243,39 @@ impl ValidatorKey {
 
     pub fn address(&self) -> [u8; 20] {
         address(&self.public_key)
+    }
+}
+
+/// A node's p2p identity in CometBFT's `node_key.json` format (ed25519), distinct from the
+/// validator (consensus) key.
+#[derive(Clone)]
+pub struct NodeKey {
+    /// 32-byte ed25519 seed.
+    pub seed: [u8; 32],
+    /// 32-byte ed25519 public key.
+    pub public_key: [u8; 32],
+}
+
+#[derive(Deserialize)]
+struct RawNodeKey {
+    priv_key: RawPubKey,
+}
+
+impl NodeKey {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw: RawNodeKey = serde_json::from_slice(&bytes)?;
+        if !raw.priv_key.kind.contains("Ed25519") {
+            bail!("only ed25519 node keys are supported");
+        }
+        let priv_bytes = B64.decode(raw.priv_key.value)?;
+        if priv_bytes.len() != 64 {
+            bail!("malformed ed25519 node key");
+        }
+        Ok(Self {
+            seed: priv_bytes[..32].try_into()?,
+            public_key: priv_bytes[32..].try_into()?,
+        })
     }
 }
 

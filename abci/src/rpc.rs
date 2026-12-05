@@ -34,9 +34,18 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tracing::{debug, info};
 
+/// Future returned by an [`Extension`]: `None` if the method is not handled.
+pub type ExtensionFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Value, String>>> + Send>>;
+
+/// Consensus-specific RPC methods (called for methods the CometBFT subset does not know).
+pub type Extension = Arc<dyn Fn(String, Value) -> ExtensionFuture + Send + Sync>;
+
 /// RPC server configuration.
 #[derive(Clone)]
 pub struct Config {
+    /// Extra, consensus-engine specific methods.
+    pub extension: Option<Extension>,
     pub listen: SocketAddr,
     pub moniker: String,
     /// ed25519 public key of the local validator (reported by `status`).
@@ -452,7 +461,14 @@ async fn dispatch(ctx: &Ctx, method: &str, params: &Value, uri: bool) -> Result<
             Ok(json!({"genesis": g}))
         }
         "net_info" => Ok(json!({"listening": true, "listeners": [], "n_peers": "0", "peers": []})),
-        _ => Err((-32601, "Method not found".into(), method.to_string())),
+        _ => {
+            if let Some(ext) = &ctx.config.extension
+                && let Some(res) = ext(method.to_string(), params.clone()).await
+            {
+                return res.map_err(invalid);
+            }
+            Err((-32601, "Method not found".into(), method.to_string()))
+        }
     }
 }
 

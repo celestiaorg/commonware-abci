@@ -1,35 +1,45 @@
 //! Glue between simplex/marshal and the generic ABCI [`Driver`].
 //!
 //! - [`App`] implements [`commonware_consensus::Application`]: it builds blocks from the ABCI
-//!   mempool (`PrepareProposal`) plus an [`Attestation`] of the latest executed block, and
-//!   verifies proposals (structure, timestamps, attestation certificate and app hash). It is
-//!   wrapped by marshal's [`Inline`](commonware_consensus::marshal::standard::Inline) adapter,
-//!   which turns it into the simplex `Automaton`/`Relay`/`Reporter` and disseminates blocks.
-//! - [`Finalizer`] receives finalized blocks from marshal *in height order* and executes them
-//!   through the driver (`ProcessProposal` + `FinalizeBlock` + `Commit`), converting the block's
-//!   attestation into `decided_last_commit`, halting on state divergence, and triggering epoch
-//!   transitions. Each block is acknowledged only after the app has committed it.
+//!   mempool (`PrepareProposal`) plus an [`Attestation`] of the latest executed block, pending
+//!   double-signing evidence, registry transactions and (in an epoch's last block) the next
+//!   epoch's configuration, and verifies all of it before voting. It is wrapped by marshal's
+//!   [`Inline`](commonware_consensus::marshal::standard::Inline) adapter.
+//! - [`Executor`] executes finalized blocks *in height order* through the driver
+//!   (`ProcessProposal` + `FinalizeBlock` + `Commit`): it converts the attestation into
+//!   `decided_last_commit`, evidence into ABCI `misbehavior`, applies registry transactions,
+//!   records epoch configurations, halts on state divergence and triggers epoch transitions.
 
 use crate::{
     block::{Attestation, Block, MAX_BLOCK_BYTES, MAX_TX_BYTES, MAX_TXS, Scheme},
-    epochs::{EnterEpoch, Epochs},
+    config::{EpochConfig, Key, MAX_REGISTRY_TXS, Registry, RegistryTx},
+    epochs::{EnterEpoch, EpochSet, Epochs},
+    evidence::{EvidencePool, MAX_EVIDENCE},
 };
-use commonware_abci::{CommitVote, Driver, FinalizedBlock, ProposalContext, TxHash, tx_hash};
+use bytes::Bytes;
+use commonware_abci::{
+    CommitVote, Driver, FinalizedBlock, Misbehavior, ProposalContext, TxHash, tx_hash,
+};
 use commonware_actor::Feedback;
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
     Epochable as _, Heightable, Reporter,
     marshal::{Update, ancestry::Ancestry, core::Mailbox as MarshalMailbox, standard::Standard},
-    simplex::types::Context,
-    types::{Epoch, Epocher as _, Height},
+    simplex::types::{Context, Finalize},
+    types::{Epoch, Height},
 };
-use commonware_cryptography::{Digested, Digestible, ed25519, sha256};
+use commonware_cryptography::{Digested, Digestible, certificate::Provider as _, ed25519, sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::Clock;
 use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
 use futures::StreamExt as _;
 use rand_core::CryptoRng;
-use std::{collections::HashSet, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// Maximum tolerated clock drift for proposal timestamps.
@@ -41,21 +51,131 @@ const MAX_PENDING_ANCESTORS: usize = 32;
 /// How far below its executed height a proposer searches for a stored finalization to attest.
 const MAX_ATTEST_SEARCH: u64 = 16;
 
-pub fn key_bytes(pk: &ed25519::PublicKey) -> [u8; 32] {
-    pk.as_ref()
-        .try_into()
-        .expect("ed25519 public key is 32 bytes")
-}
+const REGISTRY_KEY: &str = "simplex/registry";
 
 pub fn digest_bytes(d: &sha256::Digest) -> [u8; 32] {
     d.as_ref().try_into().expect("sha256 digest is 32 bytes")
 }
 
+// ---------------------------------------------------------------------------------------------
+// Registry state and pool
+// ---------------------------------------------------------------------------------------------
+
+/// Registry state after executing `height` (consensus height).
+#[derive(Clone, Debug, Default)]
+pub struct RegistryState {
+    pub height: u64,
+    pub registry: Registry,
+}
+
+impl RegistryState {
+    pub fn load(driver: &Driver) -> Option<Self> {
+        let b = driver.get_meta(REGISTRY_KEY)?;
+        let height = u64::from_be_bytes(b.get(..8)?.try_into().ok()?);
+        let registry = Registry::decode(Bytes::copy_from_slice(&b[8..])).ok()?;
+        Some(Self { height, registry })
+    }
+
+    pub fn persist(&self, driver: &Driver) -> anyhow::Result<()> {
+        let mut b = self.height.to_be_bytes().to_vec();
+        b.extend_from_slice(&self.registry.encode());
+        driver.put_meta(REGISTRY_KEY, &b)
+    }
+}
+
+/// Pending registry transactions (submitted over RPC or received from peers).
+#[derive(Clone)]
+pub struct RegistryPool {
+    inner: Arc<Mutex<BTreeMap<[u8; 32], RegistryTx>>>,
+    gossip: broadcast::Sender<RegistryTx>,
+}
+
+impl Default for RegistryPool {
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+            gossip: broadcast::channel(256).0,
+        }
+    }
+}
+
+impl RegistryPool {
+    /// Add a transaction (signature checked). Local submissions are gossiped to peers.
+    pub fn add(&self, chain_id: &str, tx: RegistryTx, local: bool) -> Result<[u8; 32], String> {
+        if !tx.verify_signature(chain_id) {
+            return Err("invalid signature".into());
+        }
+        let id = tx.id();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.len() >= 1024 {
+            return Err("registry pool full".into());
+        }
+        if inner.insert(id, tx.clone()).is_none() && local {
+            let _ = self.gossip.send(tx);
+        }
+        Ok(id)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<RegistryTx> {
+        self.gossip.subscribe()
+    }
+
+    /// Transactions that would apply on top of `registry`, in nonce order.
+    pub fn candidates(
+        &self,
+        chain_id: &str,
+        registry: &Registry,
+        is_validator: impl Fn(&Key) -> bool,
+        limit: usize,
+    ) -> Vec<RegistryTx> {
+        let mut txs: Vec<RegistryTx> = self.inner.lock().unwrap().values().cloned().collect();
+        txs.sort_by_key(|t| (t.signer, t.nonce));
+        let mut sim = registry.clone();
+        let mut out = Vec::new();
+        for tx in txs {
+            if out.len() >= limit {
+                break;
+            }
+            if sim.apply(chain_id, &tx, &is_validator).is_ok() {
+                out.push(tx);
+            }
+        }
+        out
+    }
+
+    /// Drop transactions whose nonce has been used.
+    pub fn prune(&self, registry: &Registry) {
+        self.inner
+            .lock()
+            .unwrap()
+            .retain(|_, t| t.nonce > registry.nonces.get(&t.signer).copied().unwrap_or(0));
+    }
+}
+
+/// State shared by the application, the executor and the RPC extension.
+#[derive(Clone)]
+pub struct Shared {
+    pub driver: Driver,
+    pub epochs: Epochs,
+    pub evidence: EvidencePool,
+    pub registry_pool: RegistryPool,
+    pub registry: Arc<Mutex<RegistryState>>,
+}
+
+impl Shared {
+    pub fn chain_id(&self) -> String {
+        self.driver.chain_id().to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Application (propose / verify)
+// ---------------------------------------------------------------------------------------------
+
 #[derive(Clone)]
 pub struct App {
-    driver: Driver,
+    shared: Shared,
     marshal: MarshalMailbox<Scheme, Standard<Block>>,
-    epochs: Epochs,
     /// ABCI height of consensus height 0 (`initial_height - 1`).
     offset: i64,
     /// Target interval between blocks.
@@ -66,21 +186,27 @@ pub struct App {
 
 impl App {
     pub fn new(
-        driver: Driver,
+        shared: Shared,
         marshal: MarshalMailbox<Scheme, Standard<Block>>,
-        epochs: Epochs,
         block_time: Duration,
         parent_wait: Duration,
     ) -> Self {
-        let offset = driver.genesis().initial_height - 1;
+        let offset = shared.driver.genesis().initial_height - 1;
         Self {
-            driver,
+            shared,
             marshal,
-            epochs,
             offset,
             block_time,
             parent_wait,
         }
+    }
+
+    fn driver(&self) -> &Driver {
+        &self.shared.driver
+    }
+
+    fn epochs(&self) -> &Epochs {
+        &self.shared.epochs
     }
 
     fn abci(&self, h: Height) -> i64 {
@@ -89,8 +215,13 @@ impl App {
 
     /// Attest the highest executed block above `parent_attested` that has a stored
     /// finalization.
-    async fn attestation(&self, parent_attested: Height, height: Height) -> Option<Attestation> {
-        let executed = self.driver.state().height - self.offset;
+    async fn attestation<R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        parent_attested: Height,
+        height: Height,
+    ) -> Option<Attestation> {
+        let executed = self.driver().state().height - self.offset;
         if executed <= 0 {
             return None;
         }
@@ -104,28 +235,58 @@ impl App {
             let Some(finalization) = self.marshal.get_finalization(k).await else {
                 continue;
             };
-            let app_hash = self.driver.app_hash_at(self.abci(k))?;
+            let app_hash = self.driver().app_hash_at(self.abci(k))?;
+            // Add the finalize votes that arrived after the certificate was formed.
+            let in_cert: HashSet<u32> = finalization
+                .certificate
+                .signers
+                .iter()
+                .map(|p| p.get())
+                .collect();
+            let scheme = self.epochs().scheme(finalization.epoch());
+            let mut late_votes = Vec::new();
+            if let Some(scheme) = scheme {
+                for v in self.shared.evidence.finalize_votes(&finalization.proposal) {
+                    if in_cert.contains(&v.signer.get()) {
+                        continue;
+                    }
+                    let vote = Finalize {
+                        proposal: finalization.proposal.clone(),
+                        attestation: v,
+                    };
+                    if vote.verify(rng, scheme.as_ref(), &Sequential) {
+                        late_votes.push(vote.attestation);
+                    }
+                }
+            }
+            late_votes.sort_by_key(|v| v.signer);
             return Some(Attestation {
                 height: k,
                 app_hash,
                 finalization,
+                late_votes,
             });
         }
         None
+    }
+
+    /// Wait until the app has executed `height` (ABCI).
+    async fn wait_executed(&self, height: i64) {
+        while !self
+            .driver()
+            .wait_for_height(height, Duration::from_secs(60))
+            .await
+        {
+            debug!(height, "waiting for execution");
+        }
     }
 
     /// Check an attestation against local state. Waits until the attested height is executed.
     async fn check_attestation<E: CryptoRng>(&self, rng: &mut E, a: &Attestation) -> bool {
         let abci_height = self.abci(a.height);
         // The attested block is finalized (the proposer executed it), so we will execute it too.
-        while !self
-            .driver
-            .wait_for_height(abci_height, Duration::from_secs(60))
-            .await
-        {
-            debug!(height = abci_height, "waiting to execute attested height");
-        }
-        let Some(local_hash) = self.driver.block_hash_at(abci_height) else {
+        self.wait_executed(abci_height).await;
+        let Some(local_hash) = self.driver().block_hash_at(abci_height) else {
             warn!(height = abci_height, "attested height not in local index");
             return false;
         };
@@ -136,7 +297,7 @@ impl App {
             );
             return false;
         }
-        match self.driver.app_hash_at(abci_height) {
+        match self.driver().app_hash_at(abci_height) {
             Some(h) if h == a.app_hash => {}
             other => {
                 error!(
@@ -148,7 +309,7 @@ impl App {
                 return false;
             }
         }
-        let epoch = self.epochs.epoch_of(a.height);
+        let epoch = self.epochs().epoch_of(a.height);
         if a.finalization.epoch() != epoch {
             warn!(
                 height = abci_height,
@@ -156,12 +317,42 @@ impl App {
             );
             return false;
         }
-        let Ok(_) = self.epochs.ensure(epoch) else {
+        let Some(scheme) = self.epochs().scheme(epoch) else {
             return false;
         };
-        let scheme = commonware_cryptography::certificate::Provider::scheme(&self.epochs, epoch)
-            .expect("ensured");
-        a.finalization.verify(rng, scheme.as_ref(), &Sequential)
+        if !a.finalization.verify(rng, scheme.as_ref(), &Sequential) {
+            return false;
+        }
+        // Late votes: distinct signers outside the certificate, each a valid finalize signature.
+        let mut seen: HashSet<u32> = a
+            .finalization
+            .certificate
+            .signers
+            .iter()
+            .map(|p| p.get())
+            .collect();
+        a.late_votes.iter().all(|v| {
+            seen.insert(v.signer.get())
+                && Finalize {
+                    proposal: a.finalization.proposal.clone(),
+                    attestation: v.clone(),
+                }
+                .verify(rng, scheme.as_ref(), &Sequential)
+        })
+    }
+
+    /// Configuration of `epoch` (waiting for the app to execute its config height).
+    async fn next_config(&self, epoch: Epoch, wait: Option<Duration>) -> Option<EpochConfig> {
+        let start = tokio::time::Instant::now();
+        loop {
+            if let Some(c) = self.epochs().config(epoch) {
+                return Some(c);
+            }
+            if wait.is_some_and(|w| start.elapsed() > w) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -176,13 +367,16 @@ where
 
     async fn propose(
         &mut self,
-        (runtime, context): (E, Self::Context),
+        (mut runtime, context): (E, Self::Context),
         mut ancestry: impl Ancestry<Self::Block>,
         _input: (),
     ) -> Option<Digested<Self::Block>> {
         let parent = ancestry.next().await?;
         let height = parent.height().next();
         let abci_height = self.abci(height);
+        let epoch = context.round.epoch();
+        let set = self.epochs().ensure(epoch).ok()?;
+        let proposer = set.members.consensus_of(&context.leader)?;
 
         // Pace block production (like CometBFT's `timeout_commit`).
         let target = parent.inner().timestamp + self.block_time.as_millis() as u64;
@@ -191,10 +385,29 @@ where
             runtime.sleep(Duration::from_millis(target - now)).await;
         }
 
+        // The last block of an epoch commits to the next epoch's configuration.
+        let config = if height == self.epochs().last(epoch) {
+            match self
+                .next_config(epoch.next(), Some(Duration::from_secs(5)))
+                .await
+            {
+                Some(c) => Some(c),
+                None => {
+                    warn!(
+                        height = abci_height,
+                        "next epoch config not available, not proposing"
+                    );
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+
         // Transactions already included in ancestors that the app has not executed yet must not
         // be proposed again (they are only removed from the mempool on commit).
         let mut exclude: HashSet<TxHash> = HashSet::new();
-        let executed = self.driver.state().height;
+        let executed = self.driver().state().height;
         let mut cursor = Some(parent.clone());
         let mut scanned = 0;
         while let Some(b) = cursor {
@@ -207,7 +420,6 @@ where
         }
 
         let timestamp = Driver::now_ms().max(parent.inner().timestamp);
-        let proposer = key_bytes(&context.leader);
         let ctx = ProposalContext {
             height: abci_height,
             time_ms: timestamp,
@@ -216,15 +428,41 @@ where
             hash: None,
         };
         let txs = self
-            .driver
+            .driver()
             .build_proposal(&ctx, &exclude, self.parent_wait)
             .await;
-        let attestation = self.attestation(parent.inner().attested, height).await;
+        let attestation = self
+            .attestation(&mut runtime, parent.inner().attested, height)
+            .await;
         let attested = attestation
             .as_ref()
             .map(|a| a.height)
             .unwrap_or(parent.inner().attested);
-        let block = Block::new(
+
+        // Evidence from this or the previous epoch that we can verify.
+        let evidence: Vec<_> = self
+            .shared
+            .evidence
+            .pending(epoch.get().saturating_sub(1), MAX_EVIDENCE)
+            .into_iter()
+            .filter(|e| {
+                self.epochs()
+                    .scheme(Epoch::new(e.epoch()))
+                    .is_some_and(|s| e.verify(&mut runtime, &s))
+            })
+            .collect();
+
+        let registry = {
+            let state = self.shared.registry.lock().unwrap();
+            self.shared.registry_pool.candidates(
+                self.driver().chain_id(),
+                &state.registry,
+                |k| set.is_validator(k),
+                MAX_REGISTRY_TXS,
+            )
+        };
+
+        let block = Block::with_payload(
             parent.digest(),
             height,
             timestamp,
@@ -232,6 +470,9 @@ where
             txs,
             attested,
             attestation,
+            evidence,
+            registry,
+            config,
         );
         let digest = block.digest();
         info!(
@@ -239,6 +480,9 @@ where
             view = %context.round,
             txs = block.txs.len(),
             attested = self.abci(attested),
+            evidence = block.evidence.len(),
+            registry = block.registry.len(),
+            next_config = block.config.is_some(),
             %digest,
             "proposed block"
         );
@@ -259,9 +503,14 @@ where
         let b = block.inner();
         let p = parent.inner();
         let abci_height = self.abci(b.height);
+        let epoch = context.round.epoch();
+        let Ok(set) = self.epochs().ensure(epoch) else {
+            warn!(height = abci_height, %epoch, "rejecting block: unknown epoch");
+            return false;
+        };
 
         // Consensus-level checks (deterministic).
-        if b.proposer != key_bytes(&context.leader) {
+        if Some(b.proposer) != set.members.consensus_of(&context.leader) {
             warn!(
                 height = abci_height,
                 "rejecting block: proposer is not the view leader"
@@ -305,6 +554,31 @@ where
                 }
             }
         }
+        for e in &b.evidence {
+            let ev_epoch = e.epoch();
+            if ev_epoch > epoch.get() || ev_epoch + 1 < epoch.get() {
+                warn!(
+                    height = abci_height,
+                    "rejecting block: evidence too old or from the future"
+                );
+                return false;
+            }
+            let Some(scheme) = self.epochs().scheme(Epoch::new(ev_epoch)) else {
+                return false;
+            };
+            if !e.verify(&mut runtime, &scheme) {
+                warn!(height = abci_height, "rejecting block: invalid evidence");
+                return false;
+            }
+        }
+        let chain_id = self.driver().chain_id().to_string();
+        if b.registry.iter().any(|t| !t.verify_signature(&chain_id)) {
+            warn!(
+                height = abci_height,
+                "rejecting block: invalid registry tx signature"
+            );
+            return false;
+        }
 
         // A timestamp from the future may become valid later: wait instead of rejecting.
         let now = Driver::now_ms();
@@ -312,6 +586,33 @@ where
             runtime
                 .sleep(Duration::from_millis(b.timestamp - now - MAX_DRIFT_MS))
                 .await;
+        }
+
+        // Next-epoch configuration: required (and must match ours) in the epoch's last block.
+        if b.height == self.epochs().last(epoch) {
+            let Some(committed) = &b.config else {
+                warn!(
+                    height = abci_height,
+                    "rejecting block: missing next epoch config"
+                );
+                return false;
+            };
+            let Some(local) = self.next_config(epoch.next(), None).await else {
+                return false;
+            };
+            if *committed != local {
+                error!(
+                    height = abci_height,
+                    "rejecting block: next epoch config mismatch"
+                );
+                return false;
+            }
+        } else if b.config.is_some() {
+            warn!(
+                height = abci_height,
+                "rejecting block: unexpected epoch config"
+            );
+            return false;
         }
 
         // State check: the attested app hash must match ours.
@@ -325,6 +626,10 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------------------------
+
 /// Executes finalized blocks delivered by marshal (in order, at least once).
 #[derive(Clone)]
 pub struct Finalizer {
@@ -332,44 +637,73 @@ pub struct Finalizer {
 }
 
 /// State owned by the finalizer task.
+#[derive(Clone)]
 pub struct Executor {
-    driver: Driver,
-    epochs: Epochs,
+    shared: Shared,
     offset: i64,
 }
 
+/// Map a certificate's signers to `decided_last_commit` votes of the epoch's validators.
+fn commit_votes(set: &EpochSet, signers: impl Iterator<Item = u32>) -> Vec<CommitVote> {
+    let signers: HashSet<u32> = signers.collect();
+    set.members
+        .consensus
+        .iter()
+        .zip(set.members.powers.iter())
+        .enumerate()
+        .map(|(i, (key, power))| CommitVote {
+            public_key: *key,
+            power: *power as i64,
+            signed: signers.contains(&(i as u32)),
+        })
+        .collect()
+}
+
 impl Executor {
-    pub fn new(driver: Driver, epochs: Epochs) -> Self {
-        let offset = driver.genesis().initial_height - 1;
-        Self {
-            driver,
-            epochs,
-            offset,
-        }
+    pub fn new(shared: Shared) -> Self {
+        let offset = shared.driver.genesis().initial_height - 1;
+        Self { shared, offset }
+    }
+
+    fn driver(&self) -> &Driver {
+        &self.shared.driver
+    }
+
+    fn epochs(&self) -> &Epochs {
+        &self.shared.epochs
     }
 
     /// `decided_last_commit` votes from a block's attestation.
     fn last_commit(&self, a: &Attestation) -> anyhow::Result<Vec<CommitVote>> {
-        let epoch = self.epochs.epoch_of(a.height);
-        let set = self.epochs.ensure(epoch)?;
-        let signers: HashSet<u32> = a
-            .finalization
-            .certificate
-            .signers
-            .iter()
-            .map(|p| p.get())
-            .collect();
-        Ok(set
-            .participants
-            .iter()
-            .zip(set.powers.iter())
-            .enumerate()
-            .map(|(i, (pk, power))| CommitVote {
-                public_key: key_bytes(pk),
-                power: *power,
-                signed: signers.contains(&(i as u32)),
-            })
-            .collect())
+        let set = self.epochs().ensure(self.epochs().epoch_of(a.height))?;
+        Ok(commit_votes(&set, a.signers()))
+    }
+
+    fn misbehavior(&self, b: &Block, abci_height: i64) -> Vec<Misbehavior> {
+        let mut out = Vec::new();
+        for e in &b.evidence {
+            let Some(set) = self.epochs().set(Epoch::new(e.epoch())) else {
+                continue;
+            };
+            let i = e.signer() as usize;
+            let (Some(key), Some(power)) =
+                (set.members.consensus.get(i), set.members.powers.get(i))
+            else {
+                continue;
+            };
+            if out.iter().any(|m: &Misbehavior| m.public_key == *key) {
+                continue;
+            }
+            out.push(Misbehavior {
+                public_key: *key,
+                power: *power as i64,
+                // The infraction happened while building on the parent of this block.
+                height: (abci_height - 1).max(self.offset + 1),
+                time_ms: b.timestamp,
+                total_power: set.members.total_power() as i64,
+            });
+        }
+        out
     }
 
     /// Execute one finalized block. Returns the epoch to enter if it was an epoch's last block.
@@ -379,13 +713,19 @@ impl Executor {
             return Ok(None);
         }
         let abci_height = self.offset + b.height.get() as i64;
+        if abci_height <= self.driver().state().height {
+            debug!(height = abci_height, "block already executed");
+            return Ok(None);
+        }
+        let epoch = self.epochs().epoch_of(b.height);
+        let set = self.epochs().ensure(epoch)?;
+
         let last_commit = match &b.attestation {
             Some(a) => {
-                // Divergence check: this block is final, so 2f+1 validators agreed that the
-                // attested height produced `a.app_hash`. If we computed something else, our state
-                // is not the canonical one and we must not continue.
+                // Divergence check: this block is final, so validators holding > 2/3 of the
+                // stake agreed that the attested height produced `a.app_hash`.
                 let k = self.offset + a.height.get() as i64;
-                if let Some(local) = self.driver.app_hash_at(k)
+                if let Some(local) = self.driver().app_hash_at(k)
                     && local != a.app_hash
                 {
                     error!(
@@ -400,6 +740,36 @@ impl Executor {
             }
             None => Vec::new(),
         };
+        let misbehavior = self.misbehavior(b, abci_height);
+
+        // Registry transactions (persisted before Commit, idempotent by height).
+        {
+            let mut state = self.shared.registry.lock().unwrap();
+            if state.height < b.height.get() {
+                let chain_id = self.driver().chain_id().to_string();
+                for tx in &b.registry {
+                    match state.registry.apply(&chain_id, tx, |k| set.is_validator(k)) {
+                        Ok(()) => info!(
+                            height = abci_height,
+                            signer = hex::encode(tx.signer),
+                            action = ?tx.action,
+                            "registry updated"
+                        ),
+                        Err(reason) => debug!(height = abci_height, reason, "registry tx skipped"),
+                    }
+                }
+                state.height = b.height.get();
+                state.persist(self.driver())?;
+            }
+            if b.height == self.epochs().config_height(epoch) {
+                self.epochs().store_registry_at(epoch, &state.registry)?;
+            }
+            self.shared.registry_pool.prune(&state.registry);
+        }
+        if b.height == self.epochs().last(epoch) {
+            self.epochs().store_boundary(epoch.next(), block.digest())?;
+        }
+
         let finalized = FinalizedBlock {
             height: abci_height,
             time_ms: b.timestamp,
@@ -407,22 +777,33 @@ impl Executor {
             proposer: b.proposer,
             txs: b.txs.clone(),
             last_commit,
+            misbehavior,
         };
-        self.driver.finalize(finalized).await?;
+        self.driver().finalize(finalized).await?;
+        for e in &b.evidence {
+            self.shared.evidence.mark_committed(e);
+        }
 
-        // Epoch boundary: register the next epoch's participants (derived from the state we just
-        // committed) and ask the orchestrator to move to it.
-        let epoch = self.epochs.epoch_of(b.height);
-        if self.epochs.epocher().last(epoch) == Some(b.height) {
+        // Epoch boundary: the block committed to the next epoch's configuration, which must be
+        // the one we derived ourselves.
+        if b.height == self.epochs().last(epoch) {
             let next = epoch.next();
-            self.epochs.ensure(next)?;
+            let local = self.epochs().config(next);
+            if b.config.is_none() || b.config != local {
+                error!(
+                    height = abci_height,
+                    "STATE DIVERGENCE: finalized next-epoch config differs from ours; halting"
+                );
+                std::process::exit(2);
+            }
+            self.epochs().ensure(next)?;
             return Ok(Some(next));
         }
         Ok(None)
     }
 
     /// Re-execute finalized blocks the app is missing (e.g. its data directory was restored from
-    /// an older snapshot) from marshal's archive, up to marshal's processed height.
+    /// an older backup) from marshal's archive, up to marshal's processed height.
     pub async fn replay(
         &self,
         marshal: &MarshalMailbox<Scheme, Standard<Block>>,
@@ -431,7 +812,7 @@ impl Executor {
             return Ok(());
         };
         let target = processed.height().get() as i64;
-        let start = self.driver.state().height - self.offset + 1;
+        let start = self.driver().state().height - self.offset + 1;
         if start > target {
             return Ok(());
         }
@@ -513,4 +894,25 @@ impl Reporter for Finalizer {
         }
         Feedback::Ok
     }
+}
+
+/// Initialize consensus metadata for a chain starting from genesis (idempotent).
+pub fn init_genesis(shared: &Shared) -> anyhow::Result<()> {
+    let epochs = &shared.epochs;
+    let offset = shared.driver.genesis().initial_height - 1;
+    let genesis_registry = epochs.chain.genesis_registry();
+    if epochs.config(Epoch::zero()).is_none() {
+        let validators = shared.driver.validators_at(offset)?;
+        epochs.store_config(
+            Epoch::zero(),
+            &EpochConfig::new(&validators, genesis_registry.clone()),
+        )?;
+        epochs.store_registry_at(Epoch::zero(), &genesis_registry)?;
+    }
+    let mut state = shared.registry.lock().unwrap();
+    if state.height == 0 && state.registry == Registry::default() {
+        state.registry = genesis_registry;
+        state.persist(&shared.driver)?;
+    }
+    Ok(())
 }

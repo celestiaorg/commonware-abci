@@ -30,7 +30,7 @@ pub mod store;
 pub use tendermint_proto::v0_38 as proto;
 
 pub use driver::{
-    BlockRecord, ChainState, CommitVote, Config, Driver, FinalizedBlock, ProposalContext, TxHash,
-    Validator, tx_hash,
+    BlockRecord, ChainState, CommitVote, Config, Driver, FinalizedBlock, Misbehavior,
+    ProposalContext, TxHash, Validator, tx_hash,
 };
-pub use genesis::{Genesis, ValidatorKey};
+pub use genesis::{Genesis, NodeKey, ValidatorKey};
