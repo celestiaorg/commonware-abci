@@ -1,15 +1,33 @@
 //! Block format ordered by simplex.
 //!
-//! A block is an opaque, ordered list of ABCI transactions plus the minimal metadata needed to
-//! build the ABCI `FinalizeBlock` request (height, time, proposer). Simplex only agrees on the
-//! block's SHA-256 digest; blocks themselves are disseminated (and backfilled) by marshal.
+//! A block is an opaque, ordered list of ABCI transactions plus the metadata needed to build the
+//! ABCI `FinalizeBlock` request (height, time, proposer) and an optional [`Attestation`].
+//!
+//! # Attestations
+//!
+//! ABCI execution happens only after finalization, so a block cannot commit to the state *it*
+//! produces. Instead, like CometBFT's `LastCommit` + `AppHash` header fields, the proposer embeds
+//! the finalization certificate and resulting app hash of the latest block it has executed:
+//!
+//! - every validator checks the app hash against its own state before voting, so a proposer that
+//!   diverged cannot get its block notarized and a node that diverged stops voting;
+//! - once the block is finalized, a node whose own app hash disagrees with the attested one knows
+//!   it has diverged from the canonical chain and halts;
+//! - the certificate's signer set becomes the app's `decided_last_commit` (rewards, liveness
+//!   tracking/slashing), identical on every node because it is part of the block.
+//!
+//! Simplex only agrees on the block's SHA-256 digest; blocks themselves are disseminated (and
+//! backfilled) by marshal.
 
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write, varint::UInt,
+    Buf, Encode as _, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write,
+    varint::UInt,
 };
-use commonware_consensus::{Heightable, types::Height};
+use commonware_consensus::{Heightable, simplex::types::Finalization, types::Height};
 use commonware_cryptography::{Digestible, Hasher, Sha256, sha256::Digest};
+
+pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
 
 /// Maximum number of transactions in a block.
 pub const MAX_TXS: usize = 500;
@@ -17,6 +35,47 @@ pub const MAX_TXS: usize = 500;
 pub const MAX_TX_BYTES: usize = 16 * 1024;
 /// Maximum total transaction bytes in a block (soft limit enforced by the proposer/verifier).
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum validator set size (bounds certificate decoding).
+pub const MAX_VALIDATORS: usize = 1024;
+/// Maximum app hash length.
+pub const MAX_APP_HASH: usize = 64;
+
+/// A finalized, executed ancestor: its finalization certificate and the app hash it produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attestation {
+    /// Consensus height of the attested block.
+    pub height: Height,
+    /// App hash after executing the attested block.
+    pub app_hash: Bytes,
+    /// Finalization certificate of the attested block.
+    pub finalization: Finalization<Scheme, Digest>,
+}
+
+impl Write for Attestation {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.height.write(buf);
+        self.app_hash.write(buf);
+        self.finalization.write(buf);
+    }
+}
+
+impl EncodeSize for Attestation {
+    fn encode_size(&self) -> usize {
+        self.height.encode_size() + self.app_hash.encode_size() + self.finalization.encode_size()
+    }
+}
+
+impl Read for Attestation {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(Self {
+            height: Height::read(buf)?,
+            app_hash: Bytes::read_cfg(buf, &RangeCfg::new(0..=MAX_APP_HASH))?,
+            finalization: Finalization::read_cfg(buf, &MAX_VALIDATORS)?,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
@@ -30,6 +89,11 @@ pub struct Block {
     pub proposer: [u8; 32],
     /// Opaque ABCI transactions.
     pub txs: Vec<Bytes>,
+    /// Highest attested height on this chain (carried forward from the parent if this block
+    /// carries no attestation).
+    pub attested: Height,
+    /// Optional attestation of an executed ancestor above `parent.attested`.
+    pub attestation: Option<Attestation>,
 
     /// Cached digest (not encoded).
     digest: Digest,
@@ -42,6 +106,8 @@ impl Block {
         timestamp: u64,
         proposer: [u8; 32],
         txs: Vec<Bytes>,
+        attested: Height,
+        attestation: Option<Attestation>,
     ) -> Self {
         let mut block = Self {
             parent,
@@ -49,9 +115,11 @@ impl Block {
             timestamp,
             proposer,
             txs,
+            attested,
+            attestation,
             digest: Digest::from([0u8; 32]),
         };
-        block.digest = block.compute_digest();
+        block.digest = Sha256::hash(&[&block.encode()]);
         block
     }
 
@@ -63,13 +131,9 @@ impl Block {
             genesis_time_ms,
             [0; 32],
             Vec::new(),
+            Height::zero(),
+            None,
         )
-    }
-
-    fn compute_digest(&self) -> Digest {
-        let mut buf = Vec::with_capacity(self.encode_size());
-        self.write(&mut buf);
-        Sha256::hash(&[&buf])
     }
 
     pub fn tx_bytes(&self) -> usize {
@@ -84,6 +148,8 @@ impl Write for Block {
         UInt(self.timestamp).write(buf);
         self.proposer.write(buf);
         self.txs.write(buf);
+        self.attested.write(buf);
+        self.attestation.write(buf);
     }
 }
 
@@ -94,6 +160,8 @@ impl EncodeSize for Block {
             + UInt(self.timestamp).encode_size()
             + self.proposer.encode_size()
             + self.txs.encode_size()
+            + self.attested.encode_size()
+            + self.attestation.encode_size()
     }
 }
 
@@ -109,7 +177,17 @@ impl Read for Block {
             buf,
             &(RangeCfg::new(0..=MAX_TXS), RangeCfg::new(0..=MAX_TX_BYTES)),
         )?;
-        Ok(Self::new(parent, height, timestamp, proposer, txs))
+        let attested = Height::read(buf)?;
+        let attestation = Option::<Attestation>::read_cfg(buf, &())?;
+        Ok(Self::new(
+            parent,
+            height,
+            timestamp,
+            proposer,
+            txs,
+            attested,
+            attestation,
+        ))
     }
 }
 
@@ -141,6 +219,12 @@ impl commonware_consensus::BoundedBlock for Block {
             + 32
             + UInt::<u32>::MAX_ENCODE_SIZE
             + MAX_TXS * (UInt::<u32>::MAX_ENCODE_SIZE + MAX_TX_BYTES)
+            + Height::MAX_ENCODE_SIZE
+            + 1
+            + Height::MAX_ENCODE_SIZE
+            + UInt::<u32>::MAX_ENCODE_SIZE
+            + MAX_APP_HASH
+            + Finalization::<Scheme, Digest>::max_encode_size(MAX_VALIDATORS as u32)
     }
 }
 
@@ -148,19 +232,58 @@ impl commonware_consensus::BoundedBlock for Block {
 mod tests {
     use super::*;
     use commonware_codec::{DecodeExt, Encode};
+    use commonware_consensus::{
+        simplex::types::{Finalize, Proposal},
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_parallel::Sequential;
+    use commonware_utils::{non_empty, ordered::Set};
 
     #[test]
-    fn roundtrip() {
+    fn roundtrip_with_attestation() {
+        let keys: Vec<_> = (0..4u64).map(ed25519::PrivateKey::from_seed).collect();
+        let participants = Set::from_iter_dedup(keys.iter().map(|k| k.public_key()));
+        let schemes: Vec<_> = keys
+            .iter()
+            .map(|k| Scheme::signer(b"ns", participants.clone(), k.clone()).unwrap())
+            .collect();
+        let proposal = Proposal::new(
+            Round::new(Epoch::zero(), View::new(3)),
+            View::new(2),
+            Sha256::hash(&[b"b"]),
+        );
+        let finalizes: Vec<_> = schemes[..3]
+            .iter()
+            .map(|s| Finalize::sign(s, proposal.clone()).unwrap())
+            .collect();
+        let finalization =
+            Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)
+                .unwrap();
         let b = Block::new(
             Sha256::hash(&[b"p"]),
             Height::new(7),
             1_700_000_000_000,
             [9; 32],
             vec![Bytes::from_static(b"tx1"), Bytes::from_static(b"tx2")],
+            Height::new(6),
+            Some(Attestation {
+                height: Height::new(6),
+                app_hash: Bytes::from_static(&[7; 32]),
+                finalization,
+            }),
         );
-        let enc = b.encode();
-        let dec = Block::decode(enc).unwrap();
+        let dec = Block::decode(b.encode()).unwrap();
         assert_eq!(b, dec);
         assert_eq!(b.digest(), dec.digest());
+        let signers: Vec<_> = dec
+            .attestation
+            .unwrap()
+            .finalization
+            .certificate
+            .signers
+            .iter()
+            .collect();
+        assert_eq!(signers.len(), 3);
     }
 }

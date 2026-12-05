@@ -1,3 +1,4 @@
 target/
 build/
 .devnet/
+.e2e*.log

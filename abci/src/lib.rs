@@ -10,22 +10,27 @@
 //! - [`genesis`]: CometBFT `genesis.json` / `priv_validator_key.json` parsing.
 //! - [`driver`]: handshake (`Info`/`InitChain`), mempool (`CheckTx`), proposal hooks
 //!   (`PrepareProposal`/`ProcessProposal`) and execution (`FinalizeBlock`/`Commit`).
-//! - [`rpc`]: a CometBFT-compatible JSON-RPC server so existing tooling (`simd tx/query`) works.
+//! - [`store`]: persistent block / tx / event index and validator-set history (redb).
+//! - [`rpc`]: a CometBFT-compatible JSON-RPC + websocket server so existing tooling works.
 //!
 //! A consensus implementation only has to (1) pick transactions via
-//! [`driver::Driver::build_proposal`] when it leads, (2) check proposals with
-//! [`driver::Driver::process_proposal`], and (3) hand finalized blocks, in order, to
-//! [`driver::Driver::finalize`]. See the `simplex` crate in this repository for a complete example.
+//! [`driver::Driver::build_proposal`] when it leads, and (2) hand finalized blocks, in order, to
+//! [`driver::Driver::finalize`] (which runs the authoritative `ProcessProposal`). Validator-set
+//! changes are exposed through [`driver::Driver::validators_at`]. See the `simplex` crate in this
+//! repository for a complete example.
 
 pub mod client;
 pub mod driver;
 pub mod genesis;
+pub mod query;
 pub mod rpc;
+pub mod store;
 
 /// Protobuf types (CometBFT v0.38 ABCI, wire compatible with v0.38-v0.40 / Cosmos SDK v0.50+).
 pub use tendermint_proto::v0_38 as proto;
 
 pub use driver::{
-    ChainState, Config, Driver, FinalizedBlock, ProposalContext, TxHash, Validator, tx_hash,
+    BlockRecord, ChainState, CommitVote, Config, Driver, FinalizedBlock, ProposalContext, TxHash,
+    Validator, tx_hash,
 };
 pub use genesis::{Genesis, ValidatorKey};

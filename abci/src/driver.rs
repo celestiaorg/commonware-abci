@@ -5,27 +5,35 @@
 //! `CheckTx`, and exposes the four hooks any consensus engine needs:
 //!
 //! - [`Driver::build_proposal`]: select transactions for a new block (`PrepareProposal`).
-//! - [`Driver::process_proposal`]: validate a proposed block (`ProcessProposal`).
-//! - [`Driver::finalize`]: execute a *finalized* block (`FinalizeBlock` + `Commit`).
+//! - [`Driver::finalize`]: execute a *finalized* block (`ProcessProposal`, then `FinalizeBlock` +
+//!   `Commit`).
 //! - [`Driver::query`] / [`Driver::submit_tx`]: serve clients (used by the RPC server).
+//!
+//! # Determinism
+//!
+//! `ProcessProposal` is evaluated at *execution* time, when the application is guaranteed to be
+//! at the block's parent. Every honest node therefore reaches the same verdict; a rejected block
+//! is executed with no transactions. Consensus engines are free to call
+//! [`Driver::process_proposal`] before voting as an early filter, but must not rely on it being
+//! reachable (the app may not have executed the parent yet in a pipelined protocol).
 //!
 //! The consensus engine is only responsible for ordering opaque blocks of transactions; it never
 //! needs to understand the state machine.
 
+pub use crate::store::BlockRecord;
 use crate::{
     client::Client,
     genesis::{Genesis, address},
     proto::{abci as pb, crypto, types},
+    store::Store,
 };
 use anyhow::{Context as _, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tendermint_proto::google;
@@ -47,7 +55,7 @@ pub struct Config {
     pub abci_addr: String,
     /// Parsed genesis document.
     pub genesis: Genesis,
-    /// Directory where the driver persists its small amount of state (validator set).
+    /// Directory where the driver persists its block/tx index and validator sets.
     pub data_dir: PathBuf,
     /// Upper bound on transactions per block (in addition to consensus params `block.max_bytes`).
     pub max_block_txs: usize,
@@ -59,11 +67,9 @@ pub struct Config {
     pub mempool_size: usize,
     /// How long to wait for the ABCI application to become reachable.
     pub connect_timeout: Duration,
-    /// Number of executed blocks kept in memory for RPC queries.
-    pub retain_blocks: usize,
 }
 
-/// A member of the (static) validator set.
+/// A member of the application's validator set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Validator {
     pub public_key: [u8; 32],
@@ -71,10 +77,22 @@ pub struct Validator {
     pub address: [u8; 20],
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredValidator {
-    pub_key: String,
-    power: i64,
+impl Validator {
+    pub fn new(public_key: [u8; 32], power: i64) -> Self {
+        Self {
+            public_key,
+            power,
+            address: address(&public_key),
+        }
+    }
+}
+
+/// One validator's participation in the commit of an earlier block (`decided_last_commit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitVote {
+    pub public_key: [u8; 32],
+    pub power: i64,
+    pub signed: bool,
 }
 
 /// Committed chain state.
@@ -110,25 +128,9 @@ pub struct FinalizedBlock {
     pub hash: [u8; 32],
     pub proposer: [u8; 32],
     pub txs: Vec<Bytes>,
-}
-
-/// Execution record of a committed block (served over RPC).
-#[derive(Clone, Debug)]
-pub struct BlockRecord {
-    pub height: i64,
-    pub hash: [u8; 32],
-    pub parent_hash: [u8; 32],
-    pub time_ms: u64,
-    pub proposer: [u8; 32],
-    pub txs: Vec<Bytes>,
-    pub result: pb::ResponseFinalizeBlock,
-    pub app_hash: Bytes,
-}
-
-#[derive(Default)]
-struct Store {
-    blocks: BTreeMap<i64, Arc<BlockRecord>>,
-    txs: HashMap<TxHash, (i64, u32)>,
+    /// Signers of an earlier block, as recorded *in this block* by consensus (so that every node
+    /// passes identical `decided_last_commit` votes). Empty if the block carries none.
+    pub last_commit: Vec<CommitVote>,
 }
 
 #[derive(Default)]
@@ -146,9 +148,10 @@ struct Inner {
     max_block_bytes: RwLock<usize>,
     state: watch::Sender<ChainState>,
     mempool: Mutex<Mempool>,
-    store: StdMutex<Store>,
+    store: Store,
     exec_lock: Mutex<()>,
     gossip: broadcast::Sender<Bytes>,
+    committed: broadcast::Sender<Arc<BlockRecord>>,
 }
 
 /// Handle to the ABCI application (cheap to clone).
@@ -191,7 +194,7 @@ impl Driver {
         );
 
         let genesis = &config.genesis;
-        let validators_path = config.data_dir.join("validators.json");
+        let store = Store::open(&config.data_dir.join("index.redb"))?;
         let mut max_block_bytes = config.max_block_bytes;
         if let Some(p) = genesis
             .consensus_params
@@ -202,6 +205,7 @@ impl Driver {
             max_block_bytes = max_block_bytes.min(p.max_bytes as usize);
         }
 
+        let genesis_height = (genesis.initial_height - 1) as u64;
         let (state, validators) = if info.last_block_height == 0 {
             let req = genesis.init_chain_request();
             let res = consensus
@@ -218,22 +222,11 @@ impl Driver {
             } else {
                 res.validators
             };
-            let validators = updates
-                .iter()
-                .filter(|u| u.power > 0)
-                .map(validator_from_update)
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let validators = apply_updates(Vec::new(), &updates)?;
             if validators.is_empty() {
                 bail!("InitChain produced an empty validator set");
             }
-            let stored: Vec<_> = validators
-                .iter()
-                .map(|v| StoredValidator {
-                    pub_key: B64.encode(v.public_key),
-                    power: v.power,
-                })
-                .collect();
-            std::fs::write(&validators_path, serde_json::to_vec_pretty(&stored)?)?;
+            store.put_validators(genesis_height, &validators)?;
             info!(
                 chain_id = genesis.chain_id,
                 validators = validators.len(),
@@ -248,30 +241,23 @@ impl Driver {
             };
             (state, validators)
         } else {
-            let raw = std::fs::read(&validators_path).with_context(|| {
+            let height = info.last_block_height;
+            let validators = store.validators_at(height as u64)?.with_context(|| {
                 format!(
-                    "application is at height {} but {} is missing",
-                    info.last_block_height,
-                    validators_path.display()
+                    "application is at height {height} but the driver index has no validator \
+                         set (was {} deleted?)",
+                    config.data_dir.join("index.redb").display()
                 )
             })?;
-            let stored: Vec<StoredValidator> = serde_json::from_slice(&raw)?;
-            let validators = stored
-                .iter()
-                .map(|s| {
-                    let pk: [u8; 32] = B64.decode(&s.pub_key)?[..].try_into()?;
-                    Ok(Validator {
-                        public_key: pk,
-                        power: s.power,
-                        address: address(&pk),
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let (block_hash, time_ms) = store
+                .block(height)
+                .map(|b| (b.hash[..].try_into().unwrap_or([0; 32]), b.time_ms))
+                .unwrap_or(([0; 32], 0));
             let state = ChainState {
-                height: info.last_block_height,
+                height,
                 app_hash: info.last_block_app_hash,
-                block_hash: [0; 32],
-                time_ms: 0,
+                block_hash,
+                time_ms,
             };
             (state, validators)
         };
@@ -286,9 +272,10 @@ impl Driver {
                 max_block_bytes: RwLock::new(max_block_bytes),
                 state: state_tx,
                 mempool: Mutex::new(Mempool::default()),
-                store: StdMutex::new(Store::default()),
+                store,
                 exec_lock: Mutex::new(()),
                 gossip: broadcast::channel(4096).0,
+                committed: broadcast::channel(256).0,
                 config,
             }),
         })
@@ -302,9 +289,42 @@ impl Driver {
         &self.inner.config.genesis.chain_id
     }
 
-    /// The validator set returned by `InitChain`. Consensus engines use it as their participant set.
+    /// The application's current validator set (after the last committed block).
     pub fn validators(&self) -> Vec<Validator> {
         self.inner.validators.read().unwrap().clone()
+    }
+
+    /// The validator set in effect after executing `height` (`initial_height - 1` = genesis set).
+    ///
+    /// Deterministic across nodes, so consensus engines can derive their participant sets from it
+    /// (e.g. at epoch boundaries).
+    pub fn validators_at(&self, height: i64) -> anyhow::Result<Vec<Validator>> {
+        self.inner
+            .store
+            .validators_at(height.max(0) as u64)?
+            .context("no validator set recorded at or below height")
+    }
+
+    /// App hash after executing `height`.
+    pub fn app_hash_at(&self, height: i64) -> Option<Bytes> {
+        self.inner.store.block(height).map(|b| b.app_hash)
+    }
+
+    /// Consensus hash of the block executed at `height`.
+    pub fn block_hash_at(&self, height: i64) -> Option<[u8; 32]> {
+        self.inner
+            .store
+            .block(height)
+            .and_then(|b| b.hash[..].try_into().ok())
+    }
+
+    /// Committed blocks, as they are executed (used by websocket subscriptions).
+    pub fn subscribe_blocks(&self) -> broadcast::Receiver<Arc<BlockRecord>> {
+        self.inner.committed.subscribe()
+    }
+
+    pub(crate) fn store(&self) -> &Store {
+        &self.inner.store
     }
 
     pub fn state(&self) -> ChainState {
@@ -366,26 +386,21 @@ impl Driver {
         self.is_at_parent(ctx).then_some(guard)
     }
 
-    /// Commit info for the block at `height` (votes on `height - 1`).
-    ///
-    /// Simplex finalization certificates are not threaded through to the app yet, so every
-    /// validator is reported as having signed (`BlockIdFlag::Commit`). This must be a pure function
-    /// of `height` so that `ProcessProposal` and `FinalizeBlock` see identical inputs.
-    fn last_commit(&self, height: i64) -> pb::CommitInfo {
-        if height <= self.genesis().initial_height {
-            return pb::CommitInfo::default();
-        }
+    fn commit_info(votes: &[CommitVote]) -> pb::CommitInfo {
         pb::CommitInfo {
             round: 0,
-            votes: self
-                .validators()
+            votes: votes
                 .iter()
                 .map(|v| pb::VoteInfo {
                     validator: Some(pb::Validator {
-                        address: Bytes::copy_from_slice(&v.address),
+                        address: Bytes::copy_from_slice(&address(&v.public_key)),
                         power: v.power,
                     }),
-                    block_id_flag: types::BlockIdFlag::Commit as i32,
+                    block_id_flag: if v.signed {
+                        types::BlockIdFlag::Commit as i32
+                    } else {
+                        types::BlockIdFlag::Absent as i32
+                    },
                 })
                 .collect(),
         }
@@ -451,28 +466,36 @@ impl Driver {
         }
     }
 
-    /// Validate a proposed block with `ProcessProposal`.
+    /// Early (pre-vote) `ProcessProposal` check.
     ///
-    /// Returns `Ok(true)` if the app accepted the block or if the app is not at the block's parent
-    /// (after waiting up to `wait`), in which case only consensus-level checks apply.
+    /// Returns `Ok(None)` if the app is not at the block's parent after waiting up to `wait`.
+    /// The authoritative verdict is the one taken in [`Self::finalize`].
     pub async fn process_proposal(
         &self,
         ctx: &ProposalContext,
         txs: &[Bytes],
+        last_commit: &[CommitVote],
         wait: Duration,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<bool>> {
         let Some(_guard) = self.lock_at_parent(ctx, wait).await else {
-            debug!(
-                height = ctx.height,
-                "app not at parent, skipping ProcessProposal"
-            );
-            return Ok(true);
+            return Ok(None);
         };
+        self.process_proposal_locked(ctx, txs, last_commit)
+            .await
+            .map(Some)
+    }
+
+    async fn process_proposal_locked(
+        &self,
+        ctx: &ProposalContext,
+        txs: &[Bytes],
+        last_commit: &[CommitVote],
+    ) -> anyhow::Result<bool> {
         let req = pb::RequestProcessProposal {
             txs: txs.to_vec(),
             // Must be identical to what `finalize` sends: the SDK's optimistic execution runs
             // the block with the ProcessProposal request and reuses the result in FinalizeBlock.
-            proposed_last_commit: Some(self.last_commit(ctx.height)),
+            proposed_last_commit: Some(Self::commit_info(last_commit)),
             misbehavior: vec![],
             hash: Bytes::copy_from_slice(&ctx.hash.unwrap_or_default()),
             height: ctx.height,
@@ -508,9 +531,34 @@ impl Driver {
             );
         }
 
+        // Authoritative ProcessProposal: the app is exactly at the parent now, so every honest
+        // node reaches the same verdict. Rejected blocks are executed empty.
+        let ctx = ProposalContext {
+            height: block.height,
+            time_ms: block.time_ms,
+            proposer: block.proposer,
+            parent_hash: prev.block_hash,
+            hash: Some(block.hash),
+        };
+        let accepted = self
+            .process_proposal_locked(&ctx, &block.txs, &block.last_commit)
+            .await
+            .with_context(|| format!("ProcessProposal at height {}", block.height))?;
+        let txs = if accepted {
+            block.txs.clone()
+        } else {
+            warn!(
+                height = block.height,
+                txs = block.txs.len(),
+                "app rejected finalized block in ProcessProposal; executing it empty"
+            );
+            Vec::new()
+        };
+
+        let last_commit = Self::commit_info(&block.last_commit);
         let req = pb::RequestFinalizeBlock {
-            txs: block.txs.clone(),
-            decided_last_commit: Some(self.last_commit(block.height)),
+            txs: txs.clone(),
+            decided_last_commit: Some(last_commit.clone()),
             misbehavior: vec![],
             hash: Bytes::copy_from_slice(&block.hash),
             height: block.height,
@@ -524,32 +572,30 @@ impl Driver {
             .finalize_block(req)
             .await
             .with_context(|| format!("FinalizeBlock at height {}", block.height))?;
-        if result.tx_results.len() != block.txs.len() {
+        if result.tx_results.len() != txs.len() {
             warn!(
                 height = block.height,
-                txs = block.txs.len(),
+                txs = txs.len(),
                 results = result.tx_results.len(),
                 "tx result count mismatch"
             );
         }
-        // Like CometBFT, hold the mempool lock across Commit and the recheck: Commit resets the
-        // app's CheckTx state, and a CheckTx slipping in before pending txs are re-applied would
-        // see stale sequence numbers.
-        let mut mempool = self.inner.mempool.lock().await;
-        let commit = self
-            .inner
-            .consensus
-            .commit()
-            .await
-            .with_context(|| format!("Commit at height {}", block.height))?;
 
-        if !result.validator_updates.is_empty() {
-            warn!(
+        // Validator set changes take effect in the driver immediately; consensus engines decide
+        // when to adopt them (see `validators_at`).
+        let new_validators = if result.validator_updates.is_empty() {
+            None
+        } else {
+            let current = self.validators();
+            let updated = apply_updates(current, &result.validator_updates)?;
+            info!(
                 height = block.height,
                 updates = result.validator_updates.len(),
-                "validator updates are not applied (static consensus participant set)"
+                validators = updated.len(),
+                "validator set updated"
             );
-        }
+            Some(updated)
+        };
         if let Some(p) = result
             .consensus_param_updates
             .as_ref()
@@ -562,28 +608,37 @@ impl Driver {
 
         let failed = result.tx_results.iter().filter(|r| r.code != 0).count();
         let app_hash = result.app_hash.clone();
-        let record = Arc::new(BlockRecord {
+        let record = BlockRecord {
             height: block.height,
-            hash: block.hash,
-            parent_hash: prev.block_hash,
+            hash: Bytes::copy_from_slice(&block.hash),
+            parent_hash: Bytes::copy_from_slice(&prev.block_hash),
             time_ms: block.time_ms,
-            proposer: block.proposer,
-            txs: block.txs.clone(),
-            result,
+            proposer: Bytes::copy_from_slice(&block.proposer),
+            txs: txs.clone(),
+            result: Some(result),
             app_hash: app_hash.clone(),
-        });
-        {
-            let mut store = self.inner.store.lock().unwrap();
-            for (i, tx) in block.txs.iter().enumerate() {
-                store.txs.insert(tx_hash(tx), (block.height, i as u32));
-            }
-            store.blocks.insert(block.height, record);
-            while store.blocks.len() > self.inner.config.retain_blocks {
-                let (_, old) = store.blocks.pop_first().unwrap();
-                for tx in &old.txs {
-                    store.txs.remove(&tx_hash(tx));
-                }
-            }
+            rejected: !accepted,
+            last_commit: Some(last_commit),
+        };
+        // Index (and validator set) are written *before* Commit: if we crash in between, the app
+        // re-executes this height on restart and the record is rewritten identically.
+        self.inner
+            .store
+            .put_block(&record, new_validators.as_deref())
+            .context("writing block index")?;
+
+        // Like CometBFT, hold the mempool lock across Commit and the recheck: Commit resets the
+        // app's CheckTx state, and a CheckTx slipping in before pending txs are re-applied would
+        // see stale sequence numbers.
+        let mut mempool = self.inner.mempool.lock().await;
+        let commit = self
+            .inner
+            .consensus
+            .commit()
+            .await
+            .with_context(|| format!("Commit at height {}", block.height))?;
+        if let Some(vals) = new_validators {
+            *self.inner.validators.write().unwrap() = vals;
         }
         self.inner.state.send_replace(ChainState {
             height: block.height,
@@ -593,13 +648,15 @@ impl Driver {
         });
         info!(
             height = block.height,
-            txs = block.txs.len(),
+            txs = txs.len(),
             failed,
             app_hash = hex::encode_upper(&app_hash),
             retain_height = commit.retain_height,
             "committed block"
         );
+        let _ = self.inner.committed.send(Arc::new(record));
 
+        // Drop every tx of the finalized block from the mempool, even if the block was rejected.
         self.update_mempool(&mut mempool, &block.txs).await;
         Ok(())
     }
@@ -638,7 +695,7 @@ impl Driver {
         if mempool.index.contains(&hash) {
             bail!("tx already exists in cache");
         }
-        if self.inner.store.lock().unwrap().txs.contains_key(&hash) {
+        if self.inner.store.has_tx(&hash) {
             bail!("tx already committed");
         }
         if mempool.queue.len() >= self.inner.config.mempool_size {
@@ -764,41 +821,24 @@ impl Driver {
             .await
     }
 
-    pub fn block(&self, height: i64) -> Option<Arc<BlockRecord>> {
-        self.inner
-            .store
-            .lock()
-            .unwrap()
-            .blocks
-            .get(&height)
-            .cloned()
+    pub fn block(&self, height: i64) -> Option<BlockRecord> {
+        self.inner.store.block(height)
     }
 
-    pub fn latest_block(&self) -> Option<Arc<BlockRecord>> {
+    pub fn latest_block(&self) -> Option<BlockRecord> {
         self.inner
             .store
-            .lock()
-            .unwrap()
-            .blocks
-            .last_key_value()
-            .map(|(_, b)| b.clone())
+            .latest_height()
+            .and_then(|h| self.inner.store.block(h))
     }
 
     pub fn earliest_height(&self) -> Option<i64> {
-        self.inner
-            .store
-            .lock()
-            .unwrap()
-            .blocks
-            .first_key_value()
-            .map(|(h, _)| *h)
+        self.inner.store.earliest_height()
     }
 
     /// Look up a committed transaction: (block, index in block).
-    pub fn tx(&self, hash: &TxHash) -> Option<(Arc<BlockRecord>, u32)> {
-        let store = self.inner.store.lock().unwrap();
-        let (height, index) = store.txs.get(hash)?;
-        Some((store.blocks.get(height)?.clone(), *index))
+    pub fn tx(&self, hash: &TxHash) -> Option<(BlockRecord, u32)> {
+        self.inner.store.tx(hash)
     }
 
     /// Wait until a transaction is committed (or `timeout`).
@@ -806,7 +846,7 @@ impl Driver {
         &self,
         hash: &TxHash,
         timeout: Duration,
-    ) -> Option<(Arc<BlockRecord>, u32)> {
+    ) -> Option<(BlockRecord, u32)> {
         let mut rx = self.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -830,16 +870,23 @@ impl Driver {
     }
 }
 
-fn validator_from_update(u: &pb::ValidatorUpdate) -> anyhow::Result<Validator> {
-    match u.pub_key.as_ref().and_then(|k| k.sum.as_ref()) {
-        Some(crypto::public_key::Sum::Ed25519(pk)) => {
-            let pk: [u8; 32] = pk[..].try_into().context("ed25519 key must be 32 bytes")?;
-            Ok(Validator {
-                public_key: pk,
-                power: u.power,
-                address: address(&pk),
-            })
+/// Apply ABCI validator updates (absolute powers; power 0 removes) to a validator set.
+fn apply_updates(
+    mut set: Vec<Validator>,
+    updates: &[pb::ValidatorUpdate],
+) -> anyhow::Result<Vec<Validator>> {
+    for u in updates {
+        let pk: [u8; 32] = match u.pub_key.as_ref().and_then(|k| k.sum.as_ref()) {
+            Some(crypto::public_key::Sum::Ed25519(pk)) => {
+                pk[..].try_into().context("ed25519 key must be 32 bytes")?
+            }
+            _ => bail!("only ed25519 validators are supported"),
+        };
+        set.retain(|v| v.public_key != pk);
+        if u.power > 0 {
+            set.push(Validator::new(pk, u.power));
         }
-        _ => bail!("only ed25519 validators are supported"),
     }
+    set.sort_by_key(|v| v.public_key);
+    Ok(set)
 }

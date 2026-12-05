@@ -24,6 +24,8 @@ pub struct Genesis {
     pub validators: Vec<pb::ValidatorUpdate>,
     /// SHA-256 of the raw genesis file (useful to derive a chain-specific consensus genesis).
     pub file_hash: [u8; 32],
+    /// The raw genesis file (served by the `genesis` RPC).
+    pub raw: std::sync::Arc<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +185,7 @@ impl Genesis {
             consensus_params: params.as_ref().map(parse_params),
             validators,
             file_hash: Sha256::digest(bytes).into(),
+            raw: std::sync::Arc::new(bytes.to_vec()),
         })
     }
 
