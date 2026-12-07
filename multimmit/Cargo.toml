@@ -1,0 +1,47 @@
+# Separate workspace: Multimmit is unreleased, so this crate pins Commonware to a commit of the
+# Multimmit draft PR (commonwarexyz/monorepo#4995) while `abci-simplex` stays on 2026.11.0.
+[workspace]
+
+[package]
+name = "commonware-abci-multimmit"
+description = "Drive an ABCI application (e.g. a Cosmos SDK chain) with Commonware's Multimmit consensus."
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/celestiaorg/commonware-abci"
+
+[[bin]]
+name = "abci-multimmit"
+path = "src/main.rs"
+
+[dependencies]
+commonware-abci = { path = "../abci" }
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+hex = "0.4"
+prost = "0.14"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Commonware @ cl/multimmit aaa1b89a5
+commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+
+[profile.release]
+debug = 1

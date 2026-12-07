@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Spin up a Cosmos SDK devnet whose consensus is Commonware simplex.
+# Spin up a Cosmos SDK devnet whose consensus is Commonware simplex (or Multimmit with
+# ENGINE=multimmit; Multimmit needs n >= 5f + 1, e.g. N=6 F=0).
 #
 # Nodes 0..N-1 are genesis validators (stake from STAKES), nodes N..N+F-1 are genesis full nodes
 # (observers). For every node i this starts two processes:
@@ -15,7 +16,12 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SIMD=${SIMD:-$ROOT/build/simd}
-NODE=${NODE:-$ROOT/target/release/abci-simplex}
+ENGINE=${ENGINE:-simplex}             # simplex | multimmit
+if [ "$ENGINE" = multimmit ]; then
+  NODE=${NODE:-$ROOT/multimmit/target/release/abci-multimmit}
+else
+  NODE=${NODE:-$ROOT/target/release/abci-simplex}
+fi
 N=${N:-4}
 F=${F:-1}
 STAKES=${STAKES:-300,300,100,100}   # voting power per genesis validator (x 10^6 stake)
