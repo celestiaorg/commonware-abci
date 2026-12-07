@@ -952,7 +952,6 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9#aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9"
 dependencies = [
  "ahash",
  "anyhow",

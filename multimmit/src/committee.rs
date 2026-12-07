@@ -1,22 +1,25 @@
-//! The Multimmit committee of an epoch, derived deterministically from the validator set.
+//! The Multimmit committee of an epoch, derived deterministically from its [`EpochConfig`].
 //!
-//! Participants are the validators' node (p2p) keys, sorted. Every participant produces one
-//! chain: participant `i` owns chain `i`.
+//! Participants are the validators' node (p2p) keys, sorted; each signs with its consensus key
+//! (the SDK validator key). Every participant produces one chain: participant `i` owns chain `i`.
+//! Nodes outside the committee run the engine as observers (verifier-only scheme).
 
+use crate::config::{EpochConfig, Members, to_public};
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     multimmit::{
         config::{Parameters, Protocol, Tuning},
-        scheme::{Generic, ed25519 as suite},
+        scheme::{
+            Generic,
+            ed25519::{self as suite, da, nullify, ordinary},
+        },
         types::{BlockRef, CertificateId, ChainId, CodecConfig, EpochGenesis, PathLimits},
     },
     types::{Epoch, Height, Participant, ViewDelta},
 };
 use commonware_cryptography::{Hasher as _, Sha256, ed25519, sha256::Digest};
-use commonware_utils::ordered::Set;
 use std::{sync::Arc, time::Duration};
 
-/// The signing suite: Ed25519 for every role (votes, DA and nullification certificates list
-/// their signatures, so no key ceremony is needed).
 pub type Suite = suite::Scheme;
 pub type Scheme = Generic<Suite>;
 
@@ -29,36 +32,60 @@ const NAMESPACE: &[u8] = b"_COMMONWARE_ABCI_MULTIMMIT_";
 
 pub struct Committee {
     pub protocol: Protocol<Digest>,
-    pub participants: Set<ed25519::PublicKey>,
+    pub members: Members,
     /// Our position, if we are a participant.
     pub me: Option<Participant>,
-    /// Signing scheme (verifier only for non-participants).
+    /// Signing scheme (verifier-only for observers).
     pub scheme: Scheme,
     /// Keyless verifier.
     pub verifier: Scheme,
 }
 
+fn build(
+    parameters: &Arc<Parameters>,
+    members: &Members,
+    key: Option<ed25519::PrivateKey>,
+) -> anyhow::Result<Scheme> {
+    let ns = parameters.namespace();
+    let signing: Vec<ed25519::PublicKey> = members
+        .consensus
+        .iter()
+        .map(to_public)
+        .collect::<anyhow::Result<_>>()?;
+    let p = members.participants.clone();
+    Generic::new(
+        parameters,
+        ordinary::Scheme::with_signing_keys(ns, p.clone(), signing.clone(), key.clone()),
+        da::Scheme::with_signing_keys(ns, p.clone(), signing.clone(), key.clone()),
+        nullify::Scheme::with_signing_keys(ns, p, signing, key),
+    )
+    .map_err(|e| anyhow::anyhow!("scheme: {e:?}"))
+}
+
 impl Committee {
-    /// `seed` binds the committee to the chain (chain id, genesis hash, epoch inputs).
     pub fn new(
         chain_id: &str,
-        seed: &[u8],
-        epoch: Epoch,
-        participants: Set<ed25519::PublicKey>,
-        key: &ed25519::PrivateKey,
+        genesis_hash: &[u8],
+        epoch: u64,
+        config: &EpochConfig,
+        node_key: &ed25519::PublicKey,
+        consensus_key: &ed25519::PrivateKey,
     ) -> anyhow::Result<Self> {
         use commonware_cryptography::Signer as _;
-        let n = participants.len();
+        let members = config.members()?;
+        let n = members.participants.len();
+        // The namespace binds every signature to the chain, the epoch and its exact committee.
         let namespace = Sha256::hash(&[
             NAMESPACE,
             chain_id.as_bytes(),
-            seed,
-            &epoch.get().to_be_bytes(),
+            genesis_hash,
+            &epoch.to_be_bytes(),
+            &config.encode(),
         ]);
         let producers: Vec<Participant> = (0..n).map(Participant::from_usize).collect();
         let parameters = Arc::new(
             Parameters::new(
-                epoch,
+                Epoch::new(epoch),
                 namespace.as_ref(),
                 n,
                 producers,
@@ -66,21 +93,28 @@ impl Committee {
             )
             .map_err(|e| anyhow::anyhow!("invalid multimmit parameters: {e:?}"))?,
         );
-        let protocol = Protocol::from_parameters(parameters.clone(), genesis(&namespace, epoch, n))
-            .map_err(|e| anyhow::anyhow!("invalid multimmit genesis: {e:?}"))?;
-        let me = participants
-            .position(&key.public_key())
-            .map(Participant::from_usize);
-        let verifier = Suite::verifier(&parameters, participants.clone())
-            .map_err(|e| anyhow::anyhow!("verifier: {e:?}"))?;
+        let protocol = Protocol::from_parameters(
+            parameters.clone(),
+            genesis(&namespace, Epoch::new(epoch), n),
+        )
+        .map_err(|e| anyhow::anyhow!("invalid multimmit genesis: {e:?}"))?;
+        let me = members
+            .participants
+            .position(node_key)
+            .map(Participant::from_usize)
+            // Only sign if our consensus key is the one registered for this identity.
+            .filter(|p| {
+                members.consensus[p.get() as usize]
+                    == crate::config::key_bytes(&consensus_key.public_key())
+            });
+        let verifier = build(&parameters, &members, None)?;
         let scheme = match me {
-            Some(_) => Suite::signer(&parameters, participants.clone(), key.clone())
-                .map_err(|e| anyhow::anyhow!("signer: {e:?}"))?,
+            Some(_) => build(&parameters, &members, Some(consensus_key.clone()))?,
             None => verifier.clone(),
         };
         Ok(Self {
             protocol,
-            participants,
+            members,
             me,
             scheme,
             verifier,
@@ -92,7 +126,7 @@ impl Committee {
     }
 
     pub fn chains(&self) -> u32 {
-        self.participants.len() as u32
+        self.members.participants.len() as u32
     }
 
     pub fn my_chain(&self) -> Option<ChainId> {

@@ -4,6 +4,7 @@
 //! delivers finalized blocks of all chains in one deterministic order, and the executor groups
 //! them into ABCI blocks (see [`crate::executor`]).
 
+use crate::config::{MAX_REGISTRY_TX_SIZE, MAX_REGISTRY_TXS, RegistryTx};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
 use commonware_consensus::multimmit::types::TransactionBlock;
@@ -17,12 +18,14 @@ const BODY_NAMESPACE: &[u8] = b"_COMMONWARE_ABCI_MULTIMMIT_BODY";
 pub struct Limits {
     pub max_txs: usize,
     pub max_tx_bytes: usize,
+    /// Total transaction bytes per body.
+    pub max_bytes: usize,
 }
 
 impl Limits {
     /// Largest encoded body.
     pub const fn max_body_bytes(&self) -> usize {
-        10 + 5 + self.max_txs * (5 + self.max_tx_bytes)
+        10 + 5 + self.max_txs * 5 + self.max_bytes + 5 + MAX_REGISTRY_TXS * MAX_REGISTRY_TX_SIZE
     }
 }
 
@@ -33,6 +36,8 @@ pub struct Body {
     pub timestamp_ms: u64,
     /// Transactions, in the order the producer accepted them.
     pub txs: Vec<Bytes>,
+    /// Consensus registry transactions (node-key bindings, observers), applied in stream order.
+    pub registry: Vec<RegistryTx>,
 }
 
 impl Body {
@@ -48,6 +53,7 @@ impl Write for Body {
         for tx in &self.txs {
             tx.write(buf);
         }
+        self.registry.write(buf);
     }
 }
 
@@ -56,6 +62,7 @@ impl EncodeSize for Body {
         UInt(self.timestamp_ms).encode_size()
             + UInt(self.txs.len() as u64).encode_size()
             + self.txs.iter().map(|t| t.encode_size()).sum::<usize>()
+            + self.registry.encode_size()
     }
 }
 
@@ -69,13 +76,22 @@ impl Read for Body {
             return Err(Error::Invalid("Body", "too many transactions"));
         }
         let mut txs = Vec::with_capacity(n as usize);
+        let mut total = 0usize;
         for _ in 0..n {
-            txs.push(Bytes::read_cfg(
-                buf,
-                &RangeCfg::new(1..=limits.max_tx_bytes),
-            )?);
+            let tx = Bytes::read_cfg(buf, &RangeCfg::new(1..=limits.max_tx_bytes))?;
+            total += tx.len();
+            if total > limits.max_bytes {
+                return Err(Error::Invalid("Body", "too many transaction bytes"));
+            }
+            txs.push(tx);
         }
-        Ok(Self { timestamp_ms, txs })
+        let registry =
+            Vec::<RegistryTx>::read_cfg(buf, &(RangeCfg::new(0..=MAX_REGISTRY_TXS), ()))?;
+        Ok(Self {
+            timestamp_ms,
+            txs,
+            registry,
+        })
     }
 }
 
@@ -102,10 +118,12 @@ mod tests {
         let limits = Limits {
             max_txs: 4,
             max_tx_bytes: 8,
+            max_bytes: 32,
         };
         let body = Body {
             timestamp_ms: 1_700_000_000_123,
             txs: vec![Bytes::from_static(b"a"), Bytes::from_static(b"bcdefgh")],
+            registry: Vec::new(),
         };
         let enc = body.encode();
         assert!(enc.len() <= limits.max_body_bytes());
@@ -115,6 +133,7 @@ mod tests {
         let too_many = Body {
             timestamp_ms: 0,
             txs: vec![Bytes::from_static(b"x"); 5],
+            registry: Vec::new(),
         };
         assert!(Body::read_cfg(&mut too_many.encode(), &limits).is_err());
     }

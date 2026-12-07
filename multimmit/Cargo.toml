@@ -43,5 +43,33 @@ commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = 
 commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
 commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
 
+# Separate node and consensus keys: the signing-keys part of vendor/weighted-quorum.patch, applied
+# to the pinned commonware-cryptography (see vendor/README.md).
+[patch."https://github.com/commonwarexyz/monorepo"]
+commonware-cryptography = { path = "vendor/commonware-cryptography" }
+
+# The vendored crate's packaged manifest names its siblings by crates.io version: resolve them to
+# the same pinned commit.
+[patch.crates-io]
+commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-codec-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-coding = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-formatting = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-macros-impl = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-math = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-runtime-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9" }
+commonware-cryptography = { path = "vendor/commonware-cryptography" }
+
 [profile.release]
 debug = 1

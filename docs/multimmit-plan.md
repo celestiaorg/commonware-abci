@@ -25,13 +25,22 @@ depends on `../abci` (no commonware deps) + commonware crates by git rev. simple
 ## Milestones
 M1 [DONE] single epoch, equal weights, node key signs (identity=signing). devnet 6 validators + 1 full node,
    e2e: liveness, tx burst, app-hash equality, f=1 fault tolerance (stop 1 of 6).
-M2 stake weights: vendor consensus+cryptography at pin, weight-sum instead of counts
+M2 [DEFERRED by user: equal votes for now] stake weights: vendor consensus+cryptography at pin, weight-sum instead of counts
    (faults.rs thresholds; ~100 call sites: view_quorum 27, designation 13, da 22, nullification 20,
    safe_rank 8, final_rank 9; algebra/tips.rs dense counts -> weighted). Thresholds as stake fractions:
    safe >1/5, nullification >2/5, final >3/5, DA >=3/5 (n-2f), view n-f >=4/5.
-M3 epochs: engine+marshal per epoch, new genesis facts per epoch; epoch end = ABCI height multiple of len;
+M3 [DONE] epochs: engine+marshal per epoch, new genesis facts per epoch; epoch end = ABCI height multiple of len;
    epoch-e outputs after the last sealed block are discarded (txs stay in mempool);
    transition certs in producer bodies (first ABCI block of e+1 sealed only once a batch carries a valid one);
    registry, separate consensus keys (port signing_keys patch to ed25519 certificate macro).
 M4 evidence (multimmit equivocation activities), decided_last_commit (attestations in bodies),
    state sync (marshal floor_at/install_floor + transition certs), e2e parity, README.
+
+## Status notes
+- M3 done: engine+marshal per epoch on mux sub-channels, configs from post-state of epoch end,
+  registry txs in bodies, observers (full nodes) follow, separate node/consensus keys via vendored
+  commonware-cryptography (signing_keys patch + verify_aggregates fix).
+- p2p memory: each channel's inbound mailbox reserves quota-burst x (max_peers x tracked sets) slots;
+  keep quotas ~1024/s and MAX_PEERS small (32 -> ~500MB/node).
+- Next (M4): transition certs in first bodies of an epoch, state sync from genesis via certs + marshal
+  floors, double-sign evidence, decided_last_commit from L-QC signers, e2e + README.

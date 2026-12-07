@@ -1,23 +1,22 @@
-//! The consensus-facing application: produces this validator's chain of blocks from the ABCI
-//! mempool and verifies other producers' blocks.
+//! The consensus-facing application of one epoch: produces this validator's chain of blocks from
+//! the ABCI mempool (plus pending registry transactions) and verifies other producers' blocks.
 
 use crate::{
     body::{Block, Body},
     committee::Suite,
+    config::MAX_REGISTRY_TXS,
     lanes,
+    shared::Shared,
 };
 use commonware_abci::{Driver, driver::tx_hash};
 use commonware_consensus::{
     Automaton, Heightable as _,
-    multimmit::{
-        marshal,
-        types::{ChainId, Context},
-    },
+    multimmit::{marshal, types::Context},
 };
 use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest};
 use commonware_utils::channel::oneshot;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::{Future, ready},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -31,24 +30,24 @@ pub const MAX_CLOCK_DRIFT_MS: u64 = 3_000;
 /// Minimum interval between two of our blocks that carry transactions.
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
 /// Transactions included in one of our blocks stay excluded from later blocks this long (they
-/// leave the mempool once executed; the expiry recovers transactions whose block was dropped).
-const IN_FLIGHT_EXPIRY: Duration = Duration::from_secs(60);
+/// leave the mempool once executed; the expiry recovers transactions whose block was dropped at
+/// an epoch boundary).
+const IN_FLIGHT_EXPIRY: Duration = Duration::from_secs(30);
 
+/// Producer state shared by all epochs (so in-flight transactions carry across instances).
 #[derive(Default)]
-struct Producer {
+pub struct Producer {
     last_build: Option<Instant>,
     last_timestamp: u64,
-    /// First time each mempool transaction was seen (for the lane fallback).
     first_seen: HashMap<[u8; 32], Instant>,
-    /// Transactions in our own unexecuted blocks.
     in_flight: HashMap<[u8; 32], Instant>,
 }
 
 #[derive(Clone)]
 pub struct App {
-    driver: Driver,
+    shared: Shared,
     marshal: Marshal,
-    chain: Option<ChainId>,
+    epoch: u64,
     chains: u32,
     block_time: Duration,
     max_txs: usize,
@@ -57,33 +56,34 @@ pub struct App {
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        driver: Driver,
+        shared: Shared,
         marshal: Marshal,
-        chain: Option<ChainId>,
+        epoch: u64,
         chains: u32,
         block_time: Duration,
         max_txs: usize,
         max_bytes: usize,
+        producer: Arc<Mutex<Producer>>,
     ) -> Self {
         Self {
-            driver,
+            shared,
             marshal,
-            chain,
+            epoch,
             chains,
             block_time,
             max_txs,
             max_bytes,
-            producer: Arc::default(),
+            producer,
         }
     }
 
-    /// Mempool transactions this producer should include now.
-    async fn candidates(&self, chain: ChainId) -> Vec<bytes::Bytes> {
-        let txs = self.driver.mempool_txs(self.max_txs * 4).await;
+    async fn candidates(&self, chain: u32) -> Vec<bytes::Bytes> {
+        let txs = self.shared.driver.mempool_txs(self.max_txs * 4).await;
         let now = Instant::now();
         let mut p = self.producer.lock().unwrap();
-        let live: std::collections::HashSet<[u8; 32]> = txs.iter().map(|t| tx_hash(t)).collect();
+        let live: HashSet<[u8; 32]> = txs.iter().map(|t| tx_hash(t)).collect();
         p.first_seen.retain(|h, _| live.contains(h));
         p.in_flight
             .retain(|h, at| live.contains(h) && now.duration_since(*at) < IN_FLIGHT_EXPIRY);
@@ -95,8 +95,9 @@ impl App {
                 continue;
             }
             let seen = *p.first_seen.entry(h).or_insert(now);
-            let mine = lanes::owner(&tx, self.chains) == chain.get();
-            if !mine && now.duration_since(seen) < lanes::FALLBACK_AFTER {
+            if lanes::owner(&tx, self.chains) != chain
+                && now.duration_since(seen) < lanes::FALLBACK_AFTER
+            {
                 continue;
             }
             if out.len() >= self.max_txs || bytes + tx.len() > self.max_bytes {
@@ -108,24 +109,46 @@ impl App {
         out
     }
 
+    fn registry_candidates(&self) -> Vec<crate::config::RegistryTx> {
+        let validators = self
+            .shared
+            .config(self.epoch)
+            .map(|c| c.validators)
+            .unwrap_or_default();
+        let registry = self.shared.registry.lock().unwrap().registry.clone();
+        self.shared.registry_pool.candidates(
+            &self.shared.chain_id(),
+            &registry,
+            |k| validators.iter().any(|(v, _)| v == k),
+            MAX_REGISTRY_TXS,
+        )
+    }
+
     async fn build(
         &self,
         context: Context<Digest>,
         response: &mut oneshot::Sender<Digest>,
     ) -> Option<Arc<Block>> {
-        let chain = context.chain();
+        let chain = context.chain().get();
         loop {
             if response.is_closed() {
                 return None;
             }
+            // Only the epoch being executed produces: blocks of an ended epoch are dropped.
+            if self.shared.current_epoch() != self.epoch {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
             let txs = self.candidates(chain).await;
+            let registry = self.registry_candidates();
             let since = self
                 .producer
                 .lock()
                 .unwrap()
                 .last_build
                 .map_or(Duration::MAX, |t| t.elapsed());
-            if (!txs.is_empty() && since >= MIN_INTERVAL) || since >= self.block_time {
+            let busy = !txs.is_empty() || !registry.is_empty();
+            if (busy && since >= MIN_INTERVAL) || since >= self.block_time {
                 let now = Instant::now();
                 let mut p = self.producer.lock().unwrap();
                 let timestamp_ms = Driver::now_ms().max(p.last_timestamp);
@@ -134,7 +157,11 @@ impl App {
                 for tx in &txs {
                     p.in_flight.insert(tx_hash(tx), now);
                 }
-                let body = Body { timestamp_ms, txs };
+                let body = Body {
+                    timestamp_ms,
+                    txs,
+                    registry,
+                };
                 return Some(Arc::new(Block::from_context(context, body)));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -153,13 +180,6 @@ impl Automaton for App {
         let (mut response, receiver) = oneshot::channel();
         let app = self.clone();
         tokio::spawn(async move {
-            if Some(context.chain()) != app.chain {
-                warn!(
-                    chain = context.chain().get(),
-                    "asked to build for a chain we do not own"
-                );
-                return;
-            }
             let Some(block) = app.build(context, &mut response).await else {
                 return;
             };
@@ -167,7 +187,12 @@ impl Automaton for App {
             let txs = block.body().txs.len();
             match app.marshal.stage_block(block).await {
                 Ok(_) => {
-                    debug!(height = context.height().get(), txs, "produced block");
+                    debug!(
+                        epoch = app.epoch,
+                        height = context.height().get(),
+                        txs,
+                        "produced block"
+                    );
                     let _ = response.send(digest);
                 }
                 Err(err) => warn!(%err, "cannot stage produced block"),
@@ -202,7 +227,7 @@ impl Automaton for App {
                 return;
             }
             // A timestamp from the future is not invalid, just early: wait until our clock is
-            // within the allowed drift (honest validators thus bound ABCI block time).
+            // within the allowed drift (honest DA voters thus bound ABCI block time).
             let ts = block.body().timestamp_ms;
             let now = Driver::now_ms();
             if ts > now + MAX_CLOCK_DRIFT_MS {
