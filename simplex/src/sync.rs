@@ -1,30 +1,34 @@
 //! State sync: join a running chain from an application snapshot instead of replaying from
 //! genesis.
 //!
-//! Every node serves a small request/response protocol on a dedicated p2p channel:
-//! finalized blocks (with their finalization if stored), the latest finalized tip, the
-//! application's snapshots (`ListSnapshots`) and snapshot chunks (`LoadSnapshotChunk`).
+//! Every node serves a small request/response protocol on a dedicated p2p channel: finalized
+//! blocks (with their finalization if stored), the latest finalized tip, epoch transition
+//! certificates, its own signature on a transition statement, the application's snapshots
+//! (`ListSnapshots`) and snapshot chunks (`LoadSnapshotChunk`).
 //!
-//! A new node with an empty application (`--state-sync-trust <height>:<block hash>`, like
-//! CometBFT's `trust_height`/`trust_hash`):
+//! A new node with an empty application:
 //!
-//! 1. Fetches the trusted block and walks its parents back to the previous epoch's last block,
-//!    which commits to the trusted epoch's [`EpochConfig`] (validators, stake, registry).
-//! 2. Hops forward epoch by epoch: the last block of each epoch, verified with that epoch's
-//!    finalization certificate (> 2/3 of stake), commits to the next epoch's configuration.
-//! 3. Verifies the peer's latest finalized tip `F` with the current epoch's configuration and
-//!    downloads the blocks between a snapshot height `H` and `F` (authenticated by the hash chain).
-//!    Snapshot heights are configuration heights (`snapshot-interval = epoch_length`), so the
-//!    validator set and registry at `H` are known exactly from the committed configuration.
-//! 4. Restores the snapshot through ABCI (`OfferSnapshot` / `ApplySnapshotChunk`), executes
-//!    `H+1..=F`, and requires an attestation of a height `>= H` in those finalized blocks to
-//!    match the locally computed app hash - which authenticates the restored state.
-//! 5. Starts marshal from `F` (`Start::Floor`), then runs consensus normally.
+//! 1. Starts from the genesis validator set, derived from genesis.json (no trusted hash needed;
+//!    `--state-sync-trust <height>:<hash>` optionally starts from a trusted block instead).
+//! 2. Hops forward epoch by epoch with [`Transition`] certificates: each is signed by more than
+//!    2/3 of the previous epoch's stake and certifies the next epoch's configuration and the app
+//!    hash at the boundary.
+//! 3. Verifies the peer's latest finalized tip `F` with its epoch's configuration and downloads
+//!    the blocks between a snapshot height `H` and `F` (authenticated by the hash chain).
+//!    Snapshots are taken exactly at epoch boundaries (`snapshot-interval = epoch_length`), so
+//!    the boundary's transition certifies the snapshot's block, app hash, validators and registry.
+//! 4. Restores the snapshot through ABCI (`OfferSnapshot` / `ApplySnapshotChunk`), checks the app
+//!    hash, executes `H+1..=F` and starts marshal from `F` (`Start::Floor`).
+//!
+//! Like any proof-of-stake light client following validator sets from genesis, this trusts that
+//! old validators do not collude after unbonding (long-range attacks); a trusted recent block
+//! hash removes that assumption.
 
 use crate::{
     application::{RegistryState, Shared, digest_bytes},
     block::{Block, MAX_VALIDATORS, Scheme},
-    config::EpochConfig,
+    config::Key,
+    transition::{Transition, has_quorum},
 };
 use bytes::{BufMut, Bytes};
 use commonware_abci::{Driver, proto::abci as pb};
@@ -33,10 +37,10 @@ use commonware_codec::{
     Write, varint::UInt,
 };
 use commonware_consensus::{
-    Epochable as _, Heightable as _,
+    Heightable as _,
     marshal::{core::Mailbox as MarshalMailbox, standard::Standard},
     simplex::types::Finalization,
-    types::Height,
+    types::{Epoch, Height},
 };
 use commonware_cryptography::{
     Digested, Digestible as _, certificate::Provider as _, ed25519, sha256::Digest,
@@ -45,7 +49,7 @@ use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_parallel::Sequential;
 use rand_core::CryptoRng;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -60,6 +64,7 @@ pub const MAX_CHUNK: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOTS: usize = 16;
 const MAX_METADATA: usize = 1024 * 1024;
 const FLOOR_KEY: &str = "simplex/floor";
+const MAX_TRANSITIONS: usize = 32;
 
 type Fin = Finalization<Scheme, Digest>;
 
@@ -73,6 +78,10 @@ pub enum Request {
         format: u32,
         index: u32,
     },
+    /// The responder's signature on its transition statement for an epoch.
+    TransitionVote(u64),
+    /// Stored transition certificates from an epoch on.
+    Transitions(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +99,8 @@ pub enum Response {
     Block(Option<Block>, Option<Fin>),
     Snapshots(Vec<SnapshotInfo>),
     Chunk(Option<Bytes>),
+    TransitionVote(Option<(Key, ed25519::Signature)>),
+    Transitions(Vec<Transition>),
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +166,14 @@ impl Write for Message {
                         UInt(*format).write(buf);
                         UInt(*index).write(buf);
                     }
+                    Request::TransitionVote(e) => {
+                        4u8.write(buf);
+                        UInt(*e).write(buf);
+                    }
+                    Request::Transitions(e) => {
+                        5u8.write(buf);
+                        UInt(*e).write(buf);
+                    }
                 }
             }
             Self::Response(id, r) => {
@@ -177,6 +196,14 @@ impl Write for Message {
                     Response::Chunk(c) => {
                         3u8.write(buf);
                         c.write(buf);
+                    }
+                    Response::TransitionVote(v) => {
+                        4u8.write(buf);
+                        v.write(buf);
+                    }
+                    Response::Transitions(t) => {
+                        5u8.write(buf);
+                        t.write(buf);
                     }
                 }
             }
@@ -209,6 +236,28 @@ impl Read for Message {
                     format: UInt::read(buf)?.into(),
                     index: UInt::read(buf)?.into(),
                 },
+            )),
+            (0, 4) => Ok(Self::Request(
+                id,
+                Request::TransitionVote(UInt::read(buf)?.into()),
+            )),
+            (0, 5) => Ok(Self::Request(
+                id,
+                Request::Transitions(UInt::read(buf)?.into()),
+            )),
+            (1, 4) => Ok(Self::Response(
+                id,
+                Response::TransitionVote(Option::<(Key, ed25519::Signature)>::read_cfg(
+                    buf,
+                    &((), ()),
+                )?),
+            )),
+            (1, 5) => Ok(Self::Response(
+                id,
+                Response::Transitions(Vec::<Transition>::read_cfg(
+                    buf,
+                    &(RangeCfg::new(0..=MAX_TRANSITIONS), ()),
+                )?),
             )),
             (1, 0) => Ok(Self::Response(
                 id,
@@ -255,7 +304,7 @@ pub type MarshalCell = Arc<OnceLock<MarshalMailbox<Scheme, Standard<Block>>>>;
 
 /// Start serving sync requests and return a client.
 pub fn start<S, R>(
-    driver: Driver,
+    shared: Shared,
     marshal: MarshalCell,
     (sender, mut receiver): (S, R),
 ) -> SyncClient<S>
@@ -289,11 +338,11 @@ where
                     }
                 }
                 Message::Request(id, req) => {
-                    let driver = driver.clone();
+                    let shared = shared.clone();
                     let marshal = marshal.clone();
                     let mut sender = sender.clone();
                     tokio::spawn(async move {
-                        let res = serve(&driver, &marshal, req).await;
+                        let res = serve(&shared, &marshal, req).await;
                         let msg = Message::Response(id, res).encode();
                         let _ = sender.send(Recipients::One(peer), msg, false);
                     });
@@ -304,8 +353,17 @@ where
     client
 }
 
-async fn serve(driver: &Driver, marshal: &MarshalCell, req: Request) -> Response {
+async fn serve(shared: &Shared, marshal: &MarshalCell, req: Request) -> Response {
+    let driver = &shared.driver;
     match req {
+        Request::TransitionVote(e) => {
+            Response::TransitionVote(shared.epochs.transition_vote(Epoch::new(e)))
+        }
+        Request::Transitions(from) => Response::Transitions(
+            (from..from.saturating_add(MAX_TRANSITIONS as u64))
+                .map_while(|e| shared.epochs.transition(Epoch::new(e)))
+                .collect(),
+        ),
         Request::Tip => {
             let Some(m) = marshal.get() else {
                 return Response::Tip(None);
@@ -421,24 +479,6 @@ impl<S: Sender<PublicKey = ed25519::PublicKey>> SyncClient<S> {
         anyhow::bail!("no peer could serve {what}")
     }
 
-    /// Like [`Self::block`], but returns `None` as soon as a peer answers that it does not have
-    /// the block (e.g. the last block of the current epoch).
-    async fn maybe_block(
-        &self,
-        peers: &[ed25519::PublicKey],
-        height: Height,
-    ) -> anyhow::Result<Option<(Digested<Block>, Option<Fin>)>> {
-        self.ask(peers, Request::Block(height.get()), "block", |r| match r {
-            Response::Block(Some(b), f) if b.height == height => {
-                let d = b.digest();
-                Some(Some((Digested::precomputed(b, d), f)))
-            }
-            Response::Block(None, _) => Some(None),
-            _ => None,
-        })
-        .await
-    }
-
     async fn block(
         &self,
         peers: &[ed25519::PublicKey],
@@ -468,14 +508,175 @@ pub fn saved_floor(driver: &Driver) -> Option<Fin> {
     Fin::decode_cfg(Bytes::from(b), &MAX_VALIDATORS).ok()
 }
 
-/// Run state sync (see module docs).
+// ---------------------------------------------------------------------------------------------
+// Transition certificates
+// ---------------------------------------------------------------------------------------------
+
+/// Assemble transition certificates: once a validator of the current epoch has executed the
+/// previous epoch's last block, it collects the outgoing validators' signed statements until
+/// they hold more than 2/3 of the outgoing stake, so that it can propose the epoch's first block.
+pub fn start_transition_collector<S>(client: SyncClient<S>, shared: Shared)
+where
+    S: Sender<PublicKey = ed25519::PublicKey>,
+{
+    tokio::spawn(async move {
+        let epochs = &shared.epochs;
+        let driver = &shared.driver;
+        let offset = driver.genesis().initial_height - 1;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let executed = driver.state().height - offset;
+            if executed < 0 || driver.awaiting_restore() {
+                continue;
+            }
+            let epoch = epochs.epoch_of(Height::new(executed as u64 + 1));
+            let Some(prev_epoch) = epoch.previous() else {
+                continue;
+            };
+            if epochs.transition(epoch).is_some()
+                || !epochs
+                    .set(epoch)
+                    .is_some_and(|s| s.is_validator(&epochs.me()))
+            {
+                continue;
+            }
+            let (Some(statement), Some(prev), Some(config)) = (
+                epochs.statement(epoch),
+                epochs.config(prev_epoch),
+                epochs.config(epoch),
+            ) else {
+                continue;
+            };
+            let Ok(members) = prev.members() else {
+                continue;
+            };
+            let chain_id = epochs.chain_id().to_string();
+            let total: u64 = members.total_power();
+            let mut sigs: BTreeMap<Key, ed25519::Signature> = BTreeMap::new();
+            if let Some((k, s)) = epochs.transition_vote(epoch) {
+                sigs.insert(k, s);
+            }
+            let started = tokio::time::Instant::now();
+            loop {
+                let signed: u64 = members
+                    .consensus
+                    .iter()
+                    .zip(&members.powers)
+                    .filter(|(k, _)| sigs.contains_key(*k))
+                    .map(|(_, p)| p)
+                    .sum();
+                if has_quorum(signed, total) {
+                    let t = Transition {
+                        epoch: statement.epoch,
+                        height: statement.height,
+                        block: statement.block,
+                        app_hash: statement.app_hash.clone(),
+                        config: config.clone(),
+                        signatures: sigs.iter().map(|(k, s)| (*k, s.clone())).collect(),
+                    };
+                    debug_assert!(t.verify(&chain_id, &prev));
+                    if let Err(err) = epochs.store_transition(&t) {
+                        warn!(?err, "failed to store transition");
+                    }
+                    info!(
+                        %epoch,
+                        signers = sigs.len(),
+                        signed,
+                        total,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "assembled transition certificate"
+                    );
+                    break;
+                }
+                if epochs.transition(epoch).is_some()
+                    || epochs.epoch_of(Height::new((driver.state().height - offset) as u64 + 1))
+                        != epoch
+                {
+                    break;
+                }
+                let missing: Vec<_> = members
+                    .participants
+                    .iter()
+                    .zip(&members.consensus)
+                    .filter(|(_, k)| !sigs.contains_key(*k))
+                    .map(|(n, k)| (n.clone(), *k))
+                    .collect();
+                let responses = futures::future::join_all(missing.iter().map(|(node, _)| {
+                    client.request(
+                        node,
+                        Request::TransitionVote(epoch.get()),
+                        Duration::from_secs(2),
+                    )
+                }))
+                .await;
+                for ((_, expected), res) in missing.iter().zip(responses) {
+                    if let Ok(Response::TransitionVote(Some((k, s)))) = res
+                        && k == *expected
+                        && statement.verify(&chain_id, &k, &s)
+                    {
+                        sigs.insert(k, s);
+                    }
+                }
+                if started.elapsed() > Duration::from_secs(10)
+                    && sigs.len() < members.consensus.len()
+                {
+                    debug!(%epoch, have = sigs.len(), "still collecting transition signatures");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+}
+
+impl<S: Sender<PublicKey = ed25519::PublicKey>> SyncClient<S> {
+    /// Transition certificates from `from` on, from the first peer that has any.
+    async fn transitions(
+        &self,
+        peers: &[ed25519::PublicKey],
+        from: Epoch,
+    ) -> anyhow::Result<Vec<Transition>> {
+        for _ in 0..30 {
+            let mut answered = false;
+            for peer in peers {
+                match self
+                    .request(
+                        peer,
+                        Request::Transitions(from.get()),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(Response::Transitions(list)) => {
+                        answered = true;
+                        if list.first().is_some_and(|t| t.epoch == from.get()) {
+                            return Ok(list);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => debug!(?err, ?peer, "transition request failed"),
+                }
+            }
+            if answered {
+                return Ok(Vec::new());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        anyhow::bail!("no peer answered transition requests")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State sync
+// ---------------------------------------------------------------------------------------------
+
+/// Run state sync (see module docs). `trust` optionally starts from a trusted block
+/// (`<abci height>, <block hash>`) instead of the genesis validator set.
 pub async fn state_sync<S, R>(
     client: &SyncClient<S>,
     peers: &[ed25519::PublicKey],
     shared: &Shared,
     rng: &mut R,
-    trust_height: i64,
-    trust_hash: [u8; 32],
+    trust: Option<(i64, [u8; 32])>,
 ) -> anyhow::Result<Synced>
 where
     S: Sender<PublicKey = ed25519::PublicKey>,
@@ -483,66 +684,81 @@ where
 {
     let driver = &shared.driver;
     let epochs = &shared.epochs;
+    let chain_id = driver.chain_id().to_string();
     let offset = driver.genesis().initial_height - 1;
     let len = epochs.chain.epoch_length;
 
-    // 1. Trusted block and its epoch's configuration.
-    let t = Height::new((trust_height - offset) as u64);
-    let (trusted, _) = client.block(peers, t).await?;
-    anyhow::ensure!(
-        digest_bytes(&trusted.digest()) == trust_hash,
-        "trusted block hash mismatch at height {trust_height}"
-    );
-    let mut epoch = epochs.epoch_of(t);
-    let prev = epoch
-        .previous()
-        .ok_or_else(|| anyhow::anyhow!("trust height must be after the first epoch"))?;
-    let boundary_height = epochs.last(prev);
-    let mut cursor = trusted.clone();
-    while cursor.height() > boundary_height {
-        let (parent, _) = client
-            .block(peers, cursor.height().previous().unwrap())
-            .await?;
-        anyhow::ensure!(
-            parent.digest() == cursor.inner().parent,
-            "broken hash chain"
-        );
-        cursor = parent;
-    }
-    let config = cursor
-        .inner()
-        .config
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("epoch boundary block has no config"))?;
-    epochs.store_config(epoch, &config)?;
-    epochs.store_boundary(epoch, cursor.digest())?;
-    info!(%epoch, trust_height, "state sync: trusted epoch configuration");
+    // 1. Trust root: the genesis validator set, or a trusted block's epoch configuration.
+    let mut epoch = match trust {
+        Some((trust_height, trust_hash))
+            if trust_height - offset > epochs.last(Epoch::zero()).get() as i64 =>
+        {
+            let t = Height::new((trust_height - offset) as u64);
+            let (trusted, _) = client.block(peers, t).await?;
+            anyhow::ensure!(
+                digest_bytes(&trusted.digest()) == trust_hash,
+                "trusted block hash mismatch at height {trust_height}"
+            );
+            let epoch = epochs.epoch_of(t);
+            let mut cursor = trusted;
+            while cursor.height() > epochs.first(epoch) {
+                let (parent, _) = client
+                    .block(peers, cursor.height().previous().unwrap())
+                    .await?;
+                anyhow::ensure!(
+                    parent.digest() == cursor.inner().parent,
+                    "broken hash chain"
+                );
+                cursor = parent;
+            }
+            let t = cursor
+                .inner()
+                .transition
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("epoch start block has no transition"))?;
+            epochs.store_config(epoch, &t.config)?;
+            epochs.store_boundary(epoch, t.block)?;
+            epochs.store_transition(&t)?;
+            info!(%epoch, trust_height, "state sync: trust root is a trusted block");
+            epoch
+        }
+        _ => {
+            let config = epochs.chain.genesis_config(driver.genesis())?;
+            info!(
+                validators = config.validators.len(),
+                "state sync: trust root is the genesis validator set"
+            );
+            epochs.store_config(Epoch::zero(), &config)?;
+            Epoch::zero()
+        }
+    };
 
-    // 2. Hop forward through epochs.
+    // 2. Hop forward: each transition is signed by > 2/3 of the previous epoch's stake.
     loop {
-        let last = epochs.last(epoch);
-        let Some((b, Some(fin))) = client.maybe_block(peers, last).await? else {
+        let batch = client.transitions(peers, epoch.next()).await?;
+        if batch.is_empty() {
             break;
-        };
-        let scheme = epochs
-            .scheme(epoch)
-            .ok_or_else(|| anyhow::anyhow!("no scheme for epoch {epoch}"))?;
-        anyhow::ensure!(
-            fin.epoch() == epoch
-                && fin.proposal.payload == b.digest()
-                && fin.verify(rng, scheme.as_ref(), &Sequential),
-            "invalid finalization for the last block of epoch {epoch}"
-        );
-        let next: EpochConfig = b
-            .inner()
-            .config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("epoch {epoch} last block has no config"))?;
-        epoch = epoch.next();
-        epochs.store_config(epoch, &next)?;
-        epochs.store_boundary(epoch, b.digest())?;
-        info!(%epoch, validators = next.validators.len(), "state sync: verified epoch transition");
+        }
+        for t in batch {
+            if t.epoch != epoch.next().get() {
+                break;
+            }
+            let prev = epochs
+                .config(epoch)
+                .ok_or_else(|| anyhow::anyhow!("config of epoch {epoch} unknown"))?;
+            anyhow::ensure!(
+                t.height == epochs.last(epoch).get() && t.verify(&chain_id, &prev),
+                "invalid transition certificate for epoch {}",
+                t.epoch
+            );
+            epoch = epoch.next();
+            epochs.store_config(epoch, &t.config)?;
+            epochs.store_boundary(epoch, t.block)?;
+            epochs.store_transition(&t)?;
+            debug!(%epoch, validators = t.config.validators.len(), "state sync: verified epoch transition");
+        }
     }
+    info!(%epoch, "state sync: verified epoch transitions");
 
     // 3. Verified tip.
     let (tip, floor) = client
@@ -566,34 +782,32 @@ where
     let f = tip.height;
     info!(height = f.get() as i64 + offset, %tip_epoch, "state sync: verified tip");
 
-    // 4. Pick a snapshot at a configuration height whose next config we know.
+    // 4. A snapshot at the end of an epoch whose transition we verified.
     let snapshots = client
         .ask(peers, Request::Snapshots, "snapshots", |r| match r {
             Response::Snapshots(s) if !s.is_empty() => Some(s),
             _ => None,
         })
         .await?;
-    let snapshot = snapshots
+    let usable = |s: &SnapshotInfo| -> Option<Transition> {
+        let h = s.height as i64 - offset;
+        if h <= 0 || !(s.height).is_multiple_of(len) || h as u64 >= f.get() {
+            return None;
+        }
+        let h = Height::new(h as u64);
+        let e = epochs.epoch_of(h);
+        (epochs.last(e) == h)
+            .then(|| epochs.transition(e.next()))
+            .flatten()
+    };
+    let (snapshot, transition) = snapshots
         .into_iter()
-        .filter(|s| {
-            let h = s.height as i64 - offset;
-            h > 0
-                && (h as u64).is_multiple_of(len)
-                && (h as u64) + 2 <= f.get()
-                && epochs.epoch_of(Height::new(h as u64)) < epoch
-        })
-        .max_by_key(|s| s.height)
-        .ok_or_else(|| {
-            anyhow::anyhow!("no usable snapshot (need one at a multiple of the epoch length)")
-        })?;
+        .filter_map(|s| usable(&s).map(|t| (s, t)))
+        .max_by_key(|(s, _)| s.height)
+        .ok_or_else(|| anyhow::anyhow!("no usable snapshot (need one at an epoch boundary)"))?;
     let h = Height::new(snapshot.height - offset as u64);
-    let snap_epoch = epochs.epoch_of(h);
-    let restored_config = epochs
-        .config(snap_epoch.next())
-        .ok_or_else(|| anyhow::anyhow!("config of epoch {} unknown", snap_epoch.next()))?;
 
-    // 5. Blocks H..=F via the hash chain from the verified tip (plus H-1 for the config of H's
-    //    epoch, already known if the trust point was early enough).
+    // 5. Blocks H..=F via the hash chain from the verified tip; H is certified by the transition.
     let mut blocks = vec![Digested::precomputed(tip.clone(), tip.digest())];
     while blocks.last().unwrap().height() > h {
         let child = blocks.last().unwrap();
@@ -605,36 +819,12 @@ where
     }
     blocks.reverse();
     let snap_block = blocks.remove(0);
-    if epochs.config(snap_epoch).is_none() {
-        let (prev, _) = client.block(peers, h.previous().unwrap()).await?;
-        anyhow::ensure!(
-            prev.digest() == snap_block.inner().parent,
-            "broken hash chain"
-        );
-        let c = prev
-            .inner()
-            .config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("missing config"))?;
-        epochs.store_config(snap_epoch, &c)?;
-        epochs.store_boundary(snap_epoch, prev.digest())?;
-    }
-
-    // The app hash of H, if a downloaded finalized block attests it.
-    let expected = blocks
-        .iter()
-        .filter_map(|b| b.inner().attestation.as_ref())
-        .find(|a| a.height == h)
-        .map(|a| a.app_hash.clone());
     anyhow::ensure!(
-        blocks
-            .iter()
-            .filter_map(|b| b.inner().attestation.as_ref())
-            .any(|a| a.height >= h),
-        "no attestation covers the snapshot height yet (retry later)"
+        snap_block.digest() == transition.block,
+        "snapshot block is not the certified epoch boundary"
     );
 
-    // 6. Restore.
+    // 6. Restore and check the app hash certified by the outgoing validators.
     info!(
         height = snapshot.height,
         format = snapshot.format,
@@ -650,7 +840,7 @@ where
                 hash: snapshot.hash.clone(),
                 metadata: snapshot.metadata.clone(),
             },
-            expected.clone().unwrap_or_default(),
+            transition.app_hash.clone(),
         )
         .await?;
     anyhow::ensure!(
@@ -691,27 +881,24 @@ where
             digest_bytes(&sb.parent),
             sb.timestamp,
             sb.proposer,
-            restored_config.app_validators(),
+            transition.config.app_validators(),
         )
         .await?;
-    if let Some(expected) = expected {
-        anyhow::ensure!(
-            expected == app_hash,
-            "restored app hash does not match the finalized attestation"
-        );
-        info!("state sync: restored app hash matches the finalized attestation");
-    }
+    anyhow::ensure!(
+        transition.app_hash == app_hash,
+        "restored app hash does not match the transition certificate"
+    );
+    info!("state sync: restored app hash matches the transition certificate");
 
-    // Registry at H is the one committed for the next epoch.
+    // The registry after H is the one certified for the next epoch.
     {
         let mut state = shared.registry.lock().unwrap();
         *state = RegistryState {
             height: h.get(),
-            registry: restored_config.registry.clone(),
+            registry: transition.config.registry.clone(),
         };
         state.persist(driver)?;
     }
-    epochs.store_registry_at(snap_epoch, &restored_config.registry)?;
     driver.put_meta(FLOOR_KEY, &floor.encode())?;
 
     Ok(Synced {

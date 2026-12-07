@@ -2,8 +2,9 @@
 //!
 //! - [`App`] implements [`commonware_consensus::Application`]: it builds blocks from the ABCI
 //!   mempool (`PrepareProposal`) plus an [`Attestation`] of the latest executed block, pending
-//!   double-signing evidence, registry transactions and (in an epoch's last block) the next
-//!   epoch's configuration, and verifies all of it before voting. It is wrapped by marshal's
+//!   double-signing evidence (with exact infraction heights), registry transactions and (in an
+//!   epoch's first block) the epoch's [`Transition`] certificate, and verifies all of it before
+//!   voting. It is wrapped by marshal's
 //!   [`Inline`](commonware_consensus::marshal::standard::Inline) adapter.
 //! - [`Executor`] executes finalized blocks *in height order* through the driver
 //!   (`ProcessProposal` + `FinalizeBlock` + `Commit`): it converts the attestation into
@@ -14,7 +15,8 @@ use crate::{
     block::{Attestation, Block, MAX_BLOCK_BYTES, MAX_TX_BYTES, MAX_TXS, Scheme},
     config::{EpochConfig, Key, MAX_REGISTRY_TXS, Registry, RegistryTx},
     epochs::{EnterEpoch, EpochSet, Epochs},
-    evidence::{EvidencePool, MAX_EVIDENCE},
+    evidence::{EvidencePool, Included, MAX_EVIDENCE},
+    transition::Transition,
 };
 use bytes::Bytes;
 use commonware_abci::{
@@ -341,17 +343,76 @@ impl App {
         })
     }
 
-    /// Configuration of `epoch` (waiting for the app to execute its config height).
-    async fn next_config(&self, epoch: Epoch, wait: Option<Duration>) -> Option<EpochConfig> {
+    /// Transition certificate for `epoch` assembled by the background collector.
+    async fn wait_transition(&self, epoch: Epoch, wait: Duration) -> Option<Transition> {
         let start = tokio::time::Instant::now();
         loop {
-            if let Some(c) = self.epochs().config(epoch) {
-                return Some(c);
+            if let Some(t) = self.epochs().transition(epoch) {
+                return Some(t);
             }
-            if wait.is_some_and(|w| start.elapsed() > w) {
+            if start.elapsed() > wait {
                 return None;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Check the transition certificate of the first block of `epoch` against local state.
+    async fn check_transition(&self, epoch: Epoch, t: &Transition, parent: &Block) -> bool {
+        let Some(prev_epoch) = epoch.previous() else {
+            return false;
+        };
+        if t.epoch != epoch.get() || t.height != parent.height.get() || t.block != parent.digest() {
+            warn!(%epoch, "transition does not certify the parent block");
+            return false;
+        }
+        self.wait_executed(self.abci(parent.height)).await;
+        let (Some(local), Some(prev)) = (
+            self.epochs().config(epoch),
+            self.epochs().config(prev_epoch),
+        ) else {
+            return false;
+        };
+        if t.config != local {
+            error!(%epoch, "transition config differs from ours");
+            return false;
+        }
+        if self.driver().app_hash_at(self.abci(parent.height)) != Some(t.app_hash.clone()) {
+            error!(%epoch, "transition app hash differs from ours");
+            return false;
+        }
+        t.verify(self.driver().chain_id(), &prev)
+    }
+
+    /// Height of a double-signed vote in `(epoch, view)`: one above the closest ancestor
+    /// proposed in an earlier `(epoch, view)`. `walked` caches the ancestry (parent first).
+    /// `None` if the ancestry is unavailable (e.g. below a state-sync floor).
+    async fn infraction_height<A: Ancestry<Block>>(
+        &self,
+        walked: &mut Vec<Digested<Block>>,
+        ancestry: &mut A,
+        epoch: u64,
+        view: u64,
+    ) -> Option<Height> {
+        let limit = 3 * self.epochs().chain.epoch_length as usize + 64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut i = 0;
+        loop {
+            if i >= walked.len() {
+                if i >= limit {
+                    return None;
+                }
+                let next = tokio::time::timeout_at(deadline, ancestry.next())
+                    .await
+                    .ok()??;
+                walked.push(next);
+            }
+            let b = walked[i].inner();
+            let key = (self.epochs().epoch_of(b.height).get(), b.view);
+            if b.height.is_zero() || key < (epoch, view) {
+                return Some(b.height.next());
+            }
+            i += 1;
         }
     }
 }
@@ -385,17 +446,15 @@ where
             runtime.sleep(Duration::from_millis(target - now)).await;
         }
 
-        // The last block of an epoch commits to the next epoch's configuration.
-        let config = if height == self.epochs().last(epoch) {
-            match self
-                .next_config(epoch.next(), Some(Duration::from_secs(5)))
-                .await
-            {
-                Some(c) => Some(c),
+        // The first block of an epoch carries the transition certificate.
+        let transition = if epoch.get() > 0 && height == self.epochs().first(epoch) {
+            match self.wait_transition(epoch, Duration::from_secs(2)).await {
+                Some(t) => Some(t),
                 None => {
                     warn!(
                         height = abci_height,
-                        "next epoch config not available, not proposing"
+                        %epoch,
+                        "transition certificate not assembled yet, not proposing"
                     );
                     return None;
                 }
@@ -408,15 +467,19 @@ where
         // be proposed again (they are only removed from the mempool on commit).
         let mut exclude: HashSet<TxHash> = HashSet::new();
         let executed = self.driver().state().height;
-        let mut cursor = Some(parent.clone());
+        let mut walked = vec![parent.clone()];
         let mut scanned = 0;
-        while let Some(b) = cursor {
-            if self.abci(b.inner().height) <= executed || scanned >= MAX_PENDING_ANCESTORS {
+        loop {
+            let b = walked.last().unwrap().inner();
+            if self.abci(b.height) <= executed || scanned >= MAX_PENDING_ANCESTORS {
                 break;
             }
-            exclude.extend(b.inner().txs.iter().map(|t| tx_hash(t)));
+            exclude.extend(b.txs.iter().map(|t| tx_hash(t)));
             scanned += 1;
-            cursor = ancestry.next().await;
+            match ancestry.next().await {
+                Some(next) => walked.push(next),
+                None => break,
+            }
         }
 
         let timestamp = Driver::now_ms().max(parent.inner().timestamp);
@@ -439,18 +502,34 @@ where
             .map(|a| a.height)
             .unwrap_or(parent.inner().attested);
 
-        // Evidence from this or the previous epoch that we can verify.
-        let evidence: Vec<_> = self
+        // Evidence from this or the previous epoch (from earlier views) that we can verify, with
+        // the exact height of the double-signed vote.
+        let view = context.round.view().get();
+        let mut evidence = Vec::new();
+        for e in self
             .shared
             .evidence
             .pending(epoch.get().saturating_sub(1), MAX_EVIDENCE)
-            .into_iter()
-            .filter(|e| {
-                self.epochs()
+        {
+            if (e.epoch(), e.view()) >= (epoch.get(), view)
+                || !self
+                    .epochs()
                     .scheme(Epoch::new(e.epoch()))
                     .is_some_and(|s| e.verify(&mut runtime, &s))
-            })
-            .collect();
+            {
+                continue;
+            }
+            let Some(h) = self
+                .infraction_height(&mut walked, &mut ancestry, e.epoch(), e.view())
+                .await
+            else {
+                continue;
+            };
+            evidence.push(Included {
+                evidence: e,
+                height: h,
+            });
+        }
 
         let registry = {
             let state = self.shared.registry.lock().unwrap();
@@ -470,9 +549,10 @@ where
             txs,
             attested,
             attestation,
+            view,
             evidence,
             registry,
-            config,
+            transition,
         );
         let digest = block.digest();
         info!(
@@ -482,7 +562,7 @@ where
             attested = self.abci(attested),
             evidence = block.evidence.len(),
             registry = block.registry.len(),
-            next_config = block.config.is_some(),
+            transition = block.transition.is_some(),
             %digest,
             "proposed block"
         );
@@ -515,6 +595,10 @@ where
                 height = abci_height,
                 "rejecting block: proposer is not the view leader"
             );
+            return false;
+        }
+        if b.view != context.round.view().get() {
+            warn!(height = abci_height, "rejecting block: wrong view");
             return false;
         }
         if b.timestamp < p.timestamp {
@@ -554,9 +638,11 @@ where
                 }
             }
         }
-        for e in &b.evidence {
+        let mut walked = vec![parent.clone()];
+        for inc in &b.evidence {
+            let e = &inc.evidence;
             let ev_epoch = e.epoch();
-            if ev_epoch > epoch.get() || ev_epoch + 1 < epoch.get() {
+            if (ev_epoch, e.view()) >= (epoch.get(), b.view) || ev_epoch + 1 < epoch.get() {
                 warn!(
                     height = abci_height,
                     "rejecting block: evidence too old or from the future"
@@ -568,6 +654,26 @@ where
             };
             if !e.verify(&mut runtime, &scheme) {
                 warn!(height = abci_height, "rejecting block: invalid evidence");
+                return false;
+            }
+            let computed = self
+                .infraction_height(&mut walked, &mut ancestry, ev_epoch, e.view())
+                .await;
+            let valid = match computed {
+                Some(h) => h == inc.height,
+                // Ancestry unavailable locally: accept heights within the offence's epoch.
+                None => {
+                    inc.height >= self.epochs().first(Epoch::new(ev_epoch))
+                        && inc.height <= b.height
+                }
+            };
+            if !valid {
+                warn!(
+                    height = abci_height,
+                    claimed = self.abci(inc.height),
+                    computed = computed.map(|h| self.abci(h)),
+                    "rejecting block: wrong infraction height"
+                );
                 return false;
             }
         }
@@ -588,31 +694,23 @@ where
                 .await;
         }
 
-        // Next-epoch configuration: required (and must match ours) in the epoch's last block.
-        if b.height == self.epochs().last(epoch) {
-            let Some(committed) = &b.config else {
+        // Transition certificate: required (and must match our state) in an epoch's first block.
+        let is_first = epoch.get() > 0 && b.height == self.epochs().first(epoch);
+        match (&b.transition, is_first) {
+            (Some(t), true) => {
+                if !self.check_transition(epoch, t, p).await {
+                    warn!(height = abci_height, "rejecting block: invalid transition");
+                    return false;
+                }
+            }
+            (None, false) => {}
+            _ => {
                 warn!(
                     height = abci_height,
-                    "rejecting block: missing next epoch config"
-                );
-                return false;
-            };
-            let Some(local) = self.next_config(epoch.next(), None).await else {
-                return false;
-            };
-            if *committed != local {
-                error!(
-                    height = abci_height,
-                    "rejecting block: next epoch config mismatch"
+                    "rejecting block: transition missing or unexpected"
                 );
                 return false;
             }
-        } else if b.config.is_some() {
-            warn!(
-                height = abci_height,
-                "rejecting block: unexpected epoch config"
-            );
-            return false;
         }
 
         // State check: the attested app hash must match ours.
@@ -679,9 +777,10 @@ impl Executor {
         Ok(commit_votes(&set, a.signers()))
     }
 
-    fn misbehavior(&self, b: &Block, abci_height: i64) -> Vec<Misbehavior> {
+    fn misbehavior(&self, b: &Block) -> Vec<Misbehavior> {
         let mut out = Vec::new();
-        for e in &b.evidence {
+        for inc in &b.evidence {
+            let e = &inc.evidence;
             let Some(set) = self.epochs().set(Epoch::new(e.epoch())) else {
                 continue;
             };
@@ -697,8 +796,8 @@ impl Executor {
             out.push(Misbehavior {
                 public_key: *key,
                 power: *power as i64,
-                // The infraction happened while building on the parent of this block.
-                height: (abci_height - 1).max(self.offset + 1),
+                // Height of the double-signed vote (verified by the validators).
+                height: (self.offset + inc.height.get() as i64).max(self.offset + 1),
                 time_ms: b.timestamp,
                 total_power: set.members.total_power() as i64,
             });
@@ -740,7 +839,30 @@ impl Executor {
             }
             None => Vec::new(),
         };
-        let misbehavior = self.misbehavior(b, abci_height);
+        let misbehavior = self.misbehavior(b);
+
+        // First block of an epoch: the transition certificate must match our own state.
+        if epoch.get() > 0 && b.height == self.epochs().first(epoch) {
+            let Some(t) = &b.transition else {
+                error!(
+                    height = abci_height,
+                    "STATE DIVERGENCE: finalized epoch start without transition; halting"
+                );
+                std::process::exit(2);
+            };
+            let local_hash = self.driver().app_hash_at(self.offset + t.height as i64);
+            let local_config = self.epochs().config(epoch);
+            if local_hash.is_some_and(|h| h != t.app_hash)
+                || local_config.is_some_and(|c| c != t.config)
+            {
+                error!(
+                    height = abci_height,
+                    "STATE DIVERGENCE: finalized transition certificate differs from our state; halting"
+                );
+                std::process::exit(2);
+            }
+            self.epochs().store_transition(t)?;
+        }
 
         // Registry transactions (persisted before Commit, idempotent by height).
         {
@@ -780,22 +902,14 @@ impl Executor {
             misbehavior,
         };
         self.driver().finalize(finalized).await?;
-        for e in &b.evidence {
-            self.shared.evidence.mark_committed(e);
+        for inc in &b.evidence {
+            self.shared.evidence.mark_committed(&inc.evidence);
         }
 
-        // Epoch boundary: the block committed to the next epoch's configuration, which must be
-        // the one we derived ourselves.
+        // Epoch boundary: the next epoch's configuration is the state we just produced (its
+        // outgoing validators certify it in the next epoch's first block).
         if b.height == self.epochs().last(epoch) {
             let next = epoch.next();
-            let local = self.epochs().config(next);
-            if b.config.is_none() || b.config != local {
-                error!(
-                    height = abci_height,
-                    "STATE DIVERGENCE: finalized next-epoch config differs from ours; halting"
-                );
-                std::process::exit(2);
-            }
             self.epochs().ensure(next)?;
             return Ok(Some(next));
         }
@@ -903,11 +1017,22 @@ pub fn init_genesis(shared: &Shared) -> anyhow::Result<()> {
     let genesis_registry = epochs.chain.genesis_registry();
     if epochs.config(Epoch::zero()).is_none() {
         let validators = shared.driver.validators_at(offset)?;
-        epochs.store_config(
-            Epoch::zero(),
-            &EpochConfig::new(&validators, genesis_registry.clone()),
-        )?;
-        epochs.store_registry_at(Epoch::zero(), &genesis_registry)?;
+        let config = EpochConfig::new(&validators, genesis_registry.clone());
+        // State-syncing nodes cannot run InitChain and derive epoch 0 from genesis.json instead.
+        match epochs.chain.genesis_config(shared.driver.genesis()) {
+            Ok(derived) if derived == config => {
+                info!("genesis validator set derivable from genesis.json (state sync from genesis)")
+            }
+            Ok(_) => warn!(
+                "validator set derived from genesis.json differs from InitChain: state sync will \
+                 need --state-sync-trust (or set simplex.genesis_validators)"
+            ),
+            Err(err) => warn!(
+                ?err,
+                "cannot derive the genesis validator set from genesis.json"
+            ),
+        }
+        epochs.store_config(Epoch::zero(), &config)?;
     }
     let mut state = shared.registry.lock().unwrap();
     if state.height == 0 && state.registry == Registry::default() {

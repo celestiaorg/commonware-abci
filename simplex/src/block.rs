@@ -20,9 +20,11 @@
 //!
 //! - `evidence`: double-signing evidence ([`Evidence`]), passed to the app as `misbehavior`.
 //! - `registry`: consensus registry transactions ([`RegistryTx`]: node-key bindings, observers).
-//! - `config`: in the last block of each epoch, the [`EpochConfig`] of the next epoch (stake-weighted
-//!   validator set + registry), so that state-syncing nodes and light clients can follow
-//!   validator-set changes epoch by epoch from a trusted block.
+//! - `transition`: in the first block of each epoch, the [`Transition`] certificate: the epoch's
+//!   configuration (stake-weighted validator set + registry) and the app hash after the previous
+//!   epoch's last block, signed by more than 2/3 of the previous epoch's stake. State-syncing
+//!   nodes and light clients follow validator-set changes epoch by epoch from genesis with it.
+//! - `view`: the simplex view the block was proposed in (for exact infraction heights).
 //!
 //! Simplex only agrees on the block's SHA-256 digest; blocks themselves are disseminated (and
 //! backfilled) by marshal.
@@ -37,10 +39,9 @@ use commonware_cryptography::{Digestible, Hasher, Sha256, sha256::Digest};
 
 pub use crate::config::MAX_VALIDATORS;
 use crate::{
-    config::{
-        EpochConfig, MAX_EPOCH_CONFIG_SIZE, MAX_REGISTRY_TX_SIZE, MAX_REGISTRY_TXS, RegistryTx,
-    },
-    evidence::{Evidence, MAX_EVIDENCE, MAX_EVIDENCE_SIZE},
+    config::{MAX_REGISTRY_TX_SIZE, MAX_REGISTRY_TXS, RegistryTx},
+    evidence::{Included, MAX_EVIDENCE, MAX_INCLUDED_SIZE},
+    transition::{MAX_TRANSITION_SIZE, Transition},
 };
 
 /// ed25519 certificates (patched for stake weights and separate signing keys, see `vendor/`).
@@ -124,6 +125,8 @@ pub struct Block {
     pub height: Height,
     /// Proposer's wall clock (unix milliseconds) at proposal time.
     pub timestamp: u64,
+    /// Simplex view the block was proposed in (0 for genesis).
+    pub view: u64,
     /// ed25519 public key of the proposer (all zeros for genesis).
     pub proposer: [u8; 32],
     /// Opaque ABCI transactions.
@@ -133,12 +136,12 @@ pub struct Block {
     pub attested: Height,
     /// Optional attestation of an executed ancestor above `parent.attested`.
     pub attestation: Option<Attestation>,
-    /// Double-signing evidence.
-    pub evidence: Vec<Evidence>,
+    /// Double-signing evidence with infraction heights.
+    pub evidence: Vec<Included>,
     /// Consensus registry transactions.
     pub registry: Vec<RegistryTx>,
-    /// Configuration of the next epoch (only in the last block of an epoch).
-    pub config: Option<EpochConfig>,
+    /// Epoch transition certificate (only in the first block of an epoch after epoch 0).
+    pub transition: Option<Transition>,
 
     /// Cached digest (not encoded).
     digest: Digest,
@@ -162,6 +165,7 @@ impl Block {
             txs,
             attested,
             attestation,
+            0,
             Vec::new(),
             Vec::new(),
             None,
@@ -177,21 +181,23 @@ impl Block {
         txs: Vec<Bytes>,
         attested: Height,
         attestation: Option<Attestation>,
-        evidence: Vec<Evidence>,
+        view: u64,
+        evidence: Vec<Included>,
         registry: Vec<RegistryTx>,
-        config: Option<EpochConfig>,
+        transition: Option<Transition>,
     ) -> Self {
         let mut block = Self {
             parent,
             height,
             timestamp,
+            view,
             proposer,
             txs,
             attested,
             attestation,
             evidence,
             registry,
-            config,
+            transition,
             digest: Digest::from([0u8; 32]),
         };
         block.digest = Sha256::hash(&[&block.encode()]);
@@ -221,13 +227,14 @@ impl Write for Block {
         self.parent.write(buf);
         self.height.write(buf);
         UInt(self.timestamp).write(buf);
+        UInt(self.view).write(buf);
         self.proposer.write(buf);
         self.txs.write(buf);
         self.attested.write(buf);
         self.attestation.write(buf);
         self.evidence.write(buf);
         self.registry.write(buf);
-        self.config.write(buf);
+        self.transition.write(buf);
     }
 }
 
@@ -236,13 +243,14 @@ impl EncodeSize for Block {
         self.parent.encode_size()
             + self.height.encode_size()
             + UInt(self.timestamp).encode_size()
+            + UInt(self.view).encode_size()
             + self.proposer.encode_size()
             + self.txs.encode_size()
             + self.attested.encode_size()
             + self.attestation.encode_size()
             + self.evidence.encode_size()
             + self.registry.encode_size()
-            + self.config.encode_size()
+            + self.transition.encode_size()
     }
 }
 
@@ -253,6 +261,7 @@ impl Read for Block {
         let parent = Digest::read(buf)?;
         let height = Height::read(buf)?;
         let timestamp = UInt::read(buf)?.into();
+        let view = UInt::read(buf)?.into();
         let proposer = <[u8; 32]>::read(buf)?;
         let txs = Vec::<Bytes>::read_cfg(
             buf,
@@ -260,10 +269,10 @@ impl Read for Block {
         )?;
         let attested = Height::read(buf)?;
         let attestation = Option::<Attestation>::read_cfg(buf, &())?;
-        let evidence = Vec::<Evidence>::read_cfg(buf, &(RangeCfg::new(0..=MAX_EVIDENCE), ()))?;
+        let evidence = Vec::<Included>::read_cfg(buf, &(RangeCfg::new(0..=MAX_EVIDENCE), ()))?;
         let registry =
             Vec::<RegistryTx>::read_cfg(buf, &(RangeCfg::new(0..=MAX_REGISTRY_TXS), ()))?;
-        let config = Option::<EpochConfig>::read_cfg(buf, &())?;
+        let transition = Option::<Transition>::read_cfg(buf, &())?;
         Ok(Self::with_payload(
             parent,
             height,
@@ -272,9 +281,10 @@ impl Read for Block {
             txs,
             attested,
             attestation,
+            view,
             evidence,
             registry,
-            config,
+            transition,
         ))
     }
 }
@@ -304,6 +314,7 @@ impl commonware_consensus::BoundedBlock for Block {
         Digest::SIZE
             + Height::MAX_ENCODE_SIZE
             + UInt::<u64>::MAX_ENCODE_SIZE
+            + UInt::<u64>::MAX_ENCODE_SIZE
             + 32
             + UInt::<u32>::MAX_ENCODE_SIZE
             + MAX_TXS * (UInt::<u32>::MAX_ENCODE_SIZE + MAX_TX_BYTES)
@@ -316,11 +327,11 @@ impl commonware_consensus::BoundedBlock for Block {
             + 5
             + MAX_VALIDATORS * (5 + 64)
             + 5
-            + MAX_EVIDENCE * MAX_EVIDENCE_SIZE
+            + MAX_EVIDENCE * MAX_INCLUDED_SIZE
             + 5
             + MAX_REGISTRY_TXS * MAX_REGISTRY_TX_SIZE
             + 1
-            + MAX_EPOCH_CONFIG_SIZE
+            + MAX_TRANSITION_SIZE
     }
 }
 

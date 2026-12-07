@@ -196,6 +196,103 @@ impl Genesis {
         v.get(key).cloned()
     }
 
+    /// The validator set a Cosmos SDK application returns from `InitChain`, derived from the
+    /// genesis file alone: bonded validators of an exported `staking` genesis (with
+    /// `last_validator_powers`) plus `genutil` gentxs (`MsgCreateValidator`), with power
+    /// `tokens / power_reduction`, capped at `staking.params.max_validators`.
+    ///
+    /// This lets a node that skips `InitChain` (state sync) know the genesis validators. Nodes
+    /// that do run `InitChain` compare it with the real result.
+    pub fn sdk_validators(&self, power_reduction: u128) -> anyhow::Result<Vec<([u8; 32], i64)>> {
+        let app: Value = serde_json::from_slice(&self.app_state).context("parsing app_state")?;
+        let ed25519_key = |pk: &Value| -> anyhow::Result<[u8; 32]> {
+            let kind = pk.get("@type").and_then(Value::as_str).unwrap_or_default();
+            if !kind.ends_with("ed25519.PubKey") {
+                bail!("unsupported consensus key type {kind}");
+            }
+            let key = B64.decode(pk.get("key").and_then(Value::as_str).unwrap_or_default())?;
+            key.as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("ed25519 key must be 32 bytes"))
+        };
+        let amount = |v: Option<&Value>| -> Option<u128> {
+            match v? {
+                Value::String(s) => s.parse().ok(),
+                Value::Number(n) => n.as_u64().map(u128::from),
+                _ => None,
+            }
+        };
+        let mut out: Vec<([u8; 32], i64)> = Vec::new();
+        let staking = app.get("staking");
+        let last_powers: std::collections::HashMap<&str, i64> = staking
+            .and_then(|s| s.get("last_validator_powers"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some((p.get("address")?.as_str()?, amount(p.get("power"))? as i64))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for v in staking
+            .and_then(|s| s.get("validators"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let power = match v.get("operator_address").and_then(Value::as_str) {
+                Some(op) if !last_powers.is_empty() => last_powers.get(op).copied().unwrap_or(0),
+                _ if v.get("status").and_then(Value::as_str) == Some("BOND_STATUS_BONDED") => {
+                    (amount(v.get("tokens")).unwrap_or(0) / power_reduction) as i64
+                }
+                _ => 0,
+            };
+            if power > 0 && !v.get("jailed").and_then(Value::as_bool).unwrap_or(false) {
+                out.push((
+                    ed25519_key(v.get("consensus_pubkey").unwrap_or(&Value::Null))?,
+                    power,
+                ));
+            }
+        }
+        for tx in app
+            .pointer("/genutil/gen_txs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for msg in tx
+                .pointer("/body/messages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let kind = msg.get("@type").and_then(Value::as_str).unwrap_or_default();
+                if !kind.ends_with("MsgCreateValidator") {
+                    continue;
+                }
+                let key = ed25519_key(msg.get("pubkey").unwrap_or(&Value::Null))?;
+                let power =
+                    (amount(msg.pointer("/value/amount")).unwrap_or(0) / power_reduction) as i64;
+                if power > 0 {
+                    match out.iter_mut().find(|(k, _)| *k == key) {
+                        Some(e) => e.1 += power,
+                        None => out.push((key, power)),
+                    }
+                }
+            }
+        }
+        let max = staking
+            .and_then(|s| s.pointer("/params/max_validators"))
+            .and_then(|v| amount(Some(v)))
+            .unwrap_or(100) as usize;
+        // Same order as x/staking: power descending, then address ascending.
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(address(&a.0).cmp(&address(&b.0))));
+        out.truncate(max);
+        out.sort();
+        Ok(out)
+    }
+
     pub fn init_chain_request(&self) -> pb::RequestInitChain {
         pb::RequestInitChain {
             time: Some(timestamp(self.genesis_time)),

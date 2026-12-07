@@ -44,7 +44,7 @@ Node commands:
 
 ```sh
 abci-simplex start --home H --abci tcp://… --p2p … --rpc … [--bootstrappers <nodekey>@ip:port] \
-                   [--state-sync-trust <height>:<block hash>]
+                   [--state-sync [--state-sync-trust <height>:<block hash>]]
 abci-simplex show-node-key --home H            # p2p identity (config/node_key.json)
 abci-simplex show-validator-key --home H       # consensus key (config/priv_validator_key.json)
 abci-simplex registry --home H --node http://… bind-node-key | add-observer <key> | remove-observer <key>
@@ -60,9 +60,15 @@ must share are stored there:
   "epoch_length": 20,
   "block_time_ms": 1000,
   "node_keys": { "<validator consensus key>": "<node key>", ... },
-  "observers": [ "<node key of a full node>", ... ]
+  "observers": [ "<node key of a full node>", ... ],
+  "power_reduction": 1000000,                         // optional, tokens per unit of power
+  "genesis_validators": { "<consensus key>": 300 }    // optional, see below
 }
 ```
+
+`genesis_validators` is only needed if the genesis validator set can't be derived from the app's
+genesis state, i.e. from gentxs or an exported staking genesis. State sync uses that set as its
+trust root. Every node that runs `InitChain` logs whether the derived set matches the real one.
 
 Nothing that must match across nodes is a command-line flag. Changes after genesis go through
 the on-chain registry (see below).
@@ -103,33 +109,40 @@ Simplex participants are identified by node key and verified against consensus k
 | `AddObserver` | any current validator | Allows a full node onto the network. |
 | `RemoveObserver` | any current validator | Removes a full node. |
 
-### Epochs and committed configurations
-Epoch `e` covers heights `[e·len, (e+1)·len − 1]`.
+### Epochs and transition certificates
+Epochs end at ABCI heights divisible by `epoch_length`: epoch 0 is heights 1–`len`, and epoch `e` is `e·len+1`–`(e+1)·len`. SDK snapshots (`snapshot-interval = epoch_length`) therefore fall exactly on epoch boundaries.
 
-- **Input:** the configuration of epoch `e+1` is computed from the state after the *first* block of epoch `e`. It consists of:
-  - the app's validators with their power,
-  - the registry: node-key bindings, observers and nonces.
-- **Commitment:** the last block of epoch `e` must contain that configuration. Validators check it against their own before voting.
-- **Running epochs:** an orchestrator runs one simplex engine per epoch on its own p2p sub-channel, and tracks validators as primary peers and observers as secondary peers.
-- **Effect:** validator-set changes (create-validator, unbonding, jailing) take effect one to two epochs later.
+- **Next epoch's configuration:** the state *after executing the last block* of epoch `e`. It consists of the app's validators with power, plus the registry (node-key bindings, observers, nonces). A change anywhere in epoch `e`, including its last block, takes effect in epoch `e+1`.
+- **Transition certificate:** execution happens after finality, so no block of epoch `e` can commit to that state. Instead, after executing the last block, every validator of epoch `e` signs a statement over:
+  - the new epoch,
+  - the last block's digest,
+  - the resulting app hash,
+  - the digest of the new configuration.
+
+  The incoming validators collect these signatures over the sync channel (about 200 ms on the devnet). The first block of epoch `e+1` must carry the certificate: the configuration plus signatures from more than 2/3 of epoch `e`'s stake. Validators check it against their own state before voting, and halt if a finalized one differs.
+- **Running epochs:** an orchestrator runs one simplex engine per epoch on its own p2p sub-channel. It tracks validators as primary peers and observers as secondary peers.
+
+Each certificate proves the next validator set and the boundary app hash using only the previous validator set. That is what lets state sync start from genesis.
 
 ### Double-signing evidence
 Simplex reports conflicting notarizes or finalizes, and nullify+finalize, for the same view. Engines keep full votes for recent views (`track_historical_votes`), so a conflicting vote that arrives late can still be proven.
 
 1. Proposers include pending evidence in blocks, and validators verify both signatures before voting.
 2. On execution, the evidence goes to the app as ABCI `misbehavior` (`DUPLICATE_VOTE`).
+   Each entry carries the **height of the double-signed vote**: the height a block proposed in the offending view has, or would have had, on the canonical chain. That is one above the closest ancestor proposed in an earlier `(epoch, view)`; every block records its view. The proposer computes it from the block's ancestry, validators recompute it before voting, and it becomes ABCI `Misbehavior.height`, so x/evidence slashes as of the infraction.
 3. x/evidence then slashes the validator 5%, jails it and tombstones it.
 4. The resulting validator-set change removes it from consensus at the next epoch.
 
 ### State sync
-Snapshots are taken every `epoch_length` blocks (`snapshot-interval`), at exactly the heights whose validator set and registry are committed on chain. A new node starts with an empty app and `--state-sync-trust <height>:<hash>`, a weak-subjectivity checkpoint like CometBFT's `trust_hash`. It then:
-1. Fetches the trusted block and walks back to the previous epoch's last block, which commits to the trusted epoch's configuration.
-2. Moves forward one epoch at a time. Each epoch's last block is verified by its finalization (> 2/3 of the stake) and commits to the next epoch's configuration.
-3. Verifies the peer's latest finalized block, and downloads the blocks between the snapshot and that tip, which are linked by parent hashes.
-4. Restores the SDK snapshot over ABCI (`OfferSnapshot`/`ApplySnapshotChunk`) and checks the restored app hash against a finalized attestation.
-5. Executes the blocks up to the tip and starts marshal from that finalization (`Start::Floor`).
+A new node starts with an empty app and `--state-sync`. **No trusted hash is needed.**
 
-Blocks, finalizations, snapshot lists and chunks are served by every node on a dedicated p2p channel.
+1. **Trust root:** the genesis validator set, derived from `genesis.json`. That means bonded validators of an exported staking genesis, or gentxs, with power = tokens / `power_reduction`, capped at `max_validators`. Every node that runs `InitChain` checks the derivation against the real result and logs whether it matches. Chains where it can't be derived can set `simplex.genesis_validators` explicitly.
+2. **Hop forward:** fetch transition certificates in batches and verify each with the previous epoch's validator set.
+3. **Verify the tip:** check the peer's latest finalization with its epoch's set, and download the blocks from the snapshot to the tip, which are linked by parent hashes.
+4. **Restore:** pick a snapshot at an epoch boundary whose transition is verified, restore it over ABCI (`OfferSnapshot`/`ApplySnapshotChunk`), and check the app hash against the certificate.
+5. **Catch up:** execute the remaining blocks and start marshal from the tip (`Start::Floor`).
+
+`--state-sync-trust <height>:<hash>` is still available. It starts from a trusted block's epoch instead of genesis: faster on long chains, and immune to long-range attacks. Every node stores every transition certificate and serves them, so a state-synced node can serve the next one.
 
 ### Persistence and recovery
 - **Index:** the block, tx and event index, the validator-set history and the consensus metadata (epoch configs, registry, state-sync floor) live in redb. They are written before `Commit`, so a crash re-executes the block and writes the same records again.
@@ -158,13 +171,14 @@ Setup: 4 genesis validators with power 300/300/100/100, 1 genesis full node, 20-
    - Heavy validators propose about 3× more blocks.
    - With node2 and node3 stopped (2 of 4 validators, 25% of stake), the chain keeps finalizing.
    - With only node0 stopped (3 of 4 validators up, 62.5% of stake), the chain halts, and it resumes when node0 returns.
-4. **Registry and join:** node4 binds its node key on chain, runs `create-validator`, joins the set at an epoch boundary under its node key, and signs.
-5. **Double signing:** node3 runs in equivocation test mode (`ABCI_SIMPLEX_TEST_EQUIVOCATE=1`). The evidence is committed, x/evidence slashes 5% and tombstones node3, it leaves the consensus set, and the chain continues.
-6. **On-chain observer and state sync:** a validator admits node5 with `registry add-observer`. Node5 state-syncs from a trusted height of 25, restores the height-120 snapshot, verifies it, and follows the chain with identical app hashes.
+4. **Registry and join:** node4 binds its node key on chain, runs `create-validator`, and joins the set in the very next epoch under its node key, then signs.
+5. **Double signing:** node3 runs in equivocation test mode (`ABCI_SIMPLEX_TEST_EQUIVOCATE=1`). The evidence is committed with the exact height of the double-signed view, which matches the height x/evidence records. x/evidence slashes 5% and tombstones node3, node3 leaves the consensus set in the next epoch, and the chain continues.
+6. **On-chain observer and state sync:** a validator admits node5 with `registry add-observer`. Node5 runs `--state-sync` with no trusted hash. It verifies validator sets from genesis through the transition certificates, restores the latest boundary snapshot (height 100) certified by one, and follows the chain with identical app hashes.
 7. **Final checks:**
    - identical app hashes on every honest node;
    - only the double-signer is jailed;
    - light validators are recorded in recent commits;
+   - every epoch start carries a transition certificate;
    - no ERROR lines in the logs.
 
 ## Adding another consensus engine
@@ -187,7 +201,7 @@ Call `commonware_abci::Driver`:
 ## Remaining limitations
 
 - **No IBC light client.** The RPC doesn't serve CometBFT light-client headers or commits, so IBC relayers won't work. A simplex light client could reuse the same epoch-hopping verification that state sync uses.
-- **Weak-subjectivity trust for state sync.** As with CometBFT, a syncing node needs a trusted recent block hash. Its trust root can't be derived from genesis alone, because the genesis validator set is only known after `InitChain`.
-- **Validator-set changes lag one to two epochs.** That is the price of committing every epoch's configuration in the previous epoch, which is what keeps snapshots and light clients verifiable.
-- **Infraction height is approximate.** Evidence is reported at the height of the block that includes it, minus one, rather than the exact height of the double-signed view. The SDK uses this height only for age checks and for which unbondings to slash.
+- **Long-range attacks on genesis-rooted state sync.** As with any proof-of-stake light client that follows validator sets from genesis, a syncing node trusts that old validators don't collude after unbonding. `--state-sync-trust` removes that assumption.
+- **Validator changes wait for the epoch boundary.** They take effect at the next epoch, not the next block as in CometBFT. Use a shorter `epoch_length` for faster changes, at the cost of more transition certificates.
+- **Outgoing validators must sign the transition.** Validators holding more than 2/3 of the outgoing stake must still be online right after the last block of their epoch to sign it. In CometBFT, departing validators likewise keep signing until their removal takes effect.
 - **Vendored Commonware patch.** Stake weights and separate signing keys need about 200 lines in two Commonware crates. They should be upstreamed; until then, Commonware updates mean rebasing [`vendor/weighted-quorum.patch`](vendor/weighted-quorum.patch).

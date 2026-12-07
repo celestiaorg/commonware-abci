@@ -1,14 +1,13 @@
 //! Epochs: dynamic, stake-weighted validator sets for simplex.
 //!
-//! Heights are split into fixed-length epochs (`simplex.epoch_length` in genesis). Epoch `e` covers
-//! heights `[e * len, (e + 1) * len - 1]`.
+//! Heights are split into fixed-length epochs (`simplex.epoch_length` in genesis) that end at
+//! ABCI heights divisible by the length ([`AlignedEpocher`]).
 //!
 //! - The configuration of epoch `e + 1` ([`EpochConfig`]: app validator set with voting power +
-//!   consensus registry) is taken from the state *after executing the first block of epoch `e`*
-//!   (`e * len`; genesis for `e = 0`). It is deterministic, and the last block of epoch `e` must
-//!   commit to it (validators check it before voting). Snapshot heights (`snapshot-interval =
-//!   epoch_length`) coincide with these heights, so a state-synced node knows the exact validator
-//!   set and registry of the snapshot from the committed configuration.
+//!   consensus registry) is the state *after executing the last block of epoch `e`*, so changes
+//!   made anywhere in epoch `e` take effect in epoch `e + 1`. It is certified by the outgoing
+//!   validators in the first block of epoch `e + 1` (see [`crate::transition`]). Snapshot heights
+//!   (`snapshot-interval = epoch_length`) are exactly these heights.
 //! - Each epoch runs its own simplex engine ([`Orchestrator`]) on per-epoch p2p sub-channels.
 //!   Participants are identified by their **node (p2p) keys** and sign with their **consensus
 //!   keys**; certificates need more than 2/3 of the **stake** (vendored Commonware patch), and
@@ -18,8 +17,9 @@
 use crate::{
     block::{Block, Scheme},
     byzantine,
-    config::{ChainConfig, EpochConfig, Members, Registry, key_bytes},
+    config::{ChainConfig, EpochConfig, Key, Members, Registry, key_bytes},
     evidence::EvidencePool,
+    transition::{AlignedEpocher, Statement, Transition, config_digest},
 };
 use commonware_abci::Driver;
 use commonware_codec::{DecodeExt as _, Encode as _};
@@ -31,7 +31,7 @@ use commonware_consensus::{
         elector::{self, Elector, Scheduled, Terms},
         types::{Activity, Context},
     },
-    types::{Epoch, Epocher, FixedEpocher, Height, Participant, Round, ViewDelta},
+    types::{Epoch, Epocher, Height, Participant, Round, ViewDelta},
 };
 use commonware_cryptography::{
     Digestible as _, Signer as _,
@@ -83,6 +83,10 @@ fn boundary_key(epoch: Epoch) -> String {
     format!("simplex/boundary/{}", epoch.get())
 }
 
+fn transition_key(epoch: Epoch) -> String {
+    format!("simplex/transition/{}", epoch.get())
+}
+
 fn registry_at_key(epoch: Epoch) -> String {
     format!("simplex/registry_at/{}", epoch.get())
 }
@@ -96,7 +100,7 @@ pub struct Epochs {
     namespace: Arc<Vec<u8>>,
     /// Consensus (validator) key.
     signer: ed25519::PrivateKey,
-    epocher: FixedEpocher,
+    epocher: AlignedEpocher,
     pub chain: ChainConfig,
     offset: i64,
 }
@@ -109,7 +113,12 @@ impl Epochs {
         chain: ChainConfig,
     ) -> Self {
         let offset = driver.genesis().initial_height - 1;
-        let epocher = FixedEpocher::new(NonZeroU64::new(chain.epoch_length).expect("epoch length"));
+        let epocher = AlignedEpocher::new(
+            NonZeroU64::new(chain.epoch_length)
+                .expect("epoch length")
+                .get(),
+            offset,
+        );
         Self {
             inner: Default::default(),
             driver,
@@ -121,7 +130,7 @@ impl Epochs {
         }
     }
 
-    pub fn epocher(&self) -> &FixedEpocher {
+    pub fn epocher(&self) -> &AlignedEpocher {
         &self.epocher
     }
 
@@ -149,9 +158,59 @@ impl Epochs {
         self.epocher.last(epoch).expect("epoch covered")
     }
 
-    /// Height whose post-state defines the configuration of `epoch + 1`.
+    /// Height whose post-state defines the configuration of `epoch + 1`: its last block.
     pub fn config_height(&self, epoch: Epoch) -> Height {
-        self.first(epoch)
+        self.last(epoch)
+    }
+
+    pub fn chain_id(&self) -> &str {
+        self.driver.chain_id()
+    }
+
+    // -- transitions --------------------------------------------------------------------------
+
+    /// Our statement for entering `epoch` (> 0), once we have executed the previous epoch's last
+    /// block.
+    pub fn statement(&self, epoch: Epoch) -> Option<Statement> {
+        let prev = epoch.previous()?;
+        let last = self.last(prev);
+        let abci = self.abci(last);
+        if self.driver.state().height < abci || self.driver.awaiting_restore() {
+            return None;
+        }
+        let block = Digest::from(self.driver.block_hash_at(abci)?);
+        let app_hash = self.driver.app_hash_at(abci)?;
+        let config = self.config(epoch)?;
+        Some(Statement {
+            epoch: epoch.get(),
+            height: last.get(),
+            block,
+            app_hash,
+            config: config_digest(&config),
+        })
+    }
+
+    /// Our signed vote for entering `epoch`, if we were a validator of `epoch - 1`.
+    pub fn transition_vote(&self, epoch: Epoch) -> Option<(Key, ed25519::Signature)> {
+        let prev = self.config(epoch.previous()?)?;
+        let me = self.me();
+        if !prev.validators.iter().any(|(k, _)| *k == me) {
+            return None;
+        }
+        let statement = self.statement(epoch)?;
+        Some((me, statement.sign(self.chain_id(), &self.signer)))
+    }
+
+    /// Store a transition certificate (assembled locally, verified during state sync, or from a
+    /// finalized block).
+    pub fn store_transition(&self, t: &Transition) -> anyhow::Result<()> {
+        self.driver
+            .put_meta(&transition_key(Epoch::new(t.epoch)), &t.encode())
+    }
+
+    pub fn transition(&self, epoch: Epoch) -> Option<Transition> {
+        let b = self.driver.get_meta(&transition_key(epoch))?;
+        Transition::decode(bytes::Bytes::from(b)).ok()
     }
 
     // -- persistence --------------------------------------------------------------------------

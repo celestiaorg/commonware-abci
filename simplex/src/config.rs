@@ -7,8 +7,8 @@
 //!   include in blocks. It binds validators' consensus keys to their p2p (node) keys and holds the
 //!   set of observers (full nodes) allowed on the network, added/removed by current validators.
 //! - [`EpochConfig`]: everything needed to run an epoch - the stake-weighted validator set and the
-//!   registry - committed in the last block of the previous epoch so that light clients and
-//!   state-syncing nodes can follow validator-set changes from a trusted block.
+//!   registry - certified at each epoch boundary (see [`crate::transition`]) so that light clients
+//!   and state-syncing nodes can follow validator-set changes from genesis.
 
 use bytes::{BufMut, Bytes};
 use commonware_abci::{Genesis, Validator};
@@ -62,6 +62,11 @@ pub struct ChainConfig {
     pub observers: Vec<Key>,
     /// Node (p2p) keys of genesis validators: consensus key -> node key.
     pub node_keys: Vec<(Key, Key)>,
+    /// Tokens per unit of voting power (`sdk.DefaultPowerReduction` = 10^6).
+    pub power_reduction: u64,
+    /// Explicit genesis validator set (consensus key, power). Only needed if the app's genesis
+    /// validators cannot be derived from its genesis state (see [`Genesis::sdk_validators`]).
+    pub genesis_validators: Option<Vec<(Key, u64)>>,
 }
 
 impl Default for ChainConfig {
@@ -71,6 +76,8 @@ impl Default for ChainConfig {
             block_time_ms: 1000,
             observers: Vec::new(),
             node_keys: Vec::new(),
+            power_reduction: 1_000_000,
+            genesis_validators: None,
         }
     }
 }
@@ -112,11 +119,43 @@ impl ChainConfig {
                     .push((decode_hex_key(consensus)?, decode_hex_key(node)?));
             }
         }
+        if let Some(v) = section.get("power_reduction").and_then(as_u64) {
+            cfg.power_reduction = v.max(1);
+        }
+        if let Some(map) = section.get("genesis_validators").and_then(Value::as_object) {
+            let mut vals = Vec::new();
+            for (k, p) in map {
+                let p = as_u64(p).ok_or_else(|| anyhow::anyhow!("invalid genesis power"))?;
+                vals.push((decode_hex_key(k)?, p));
+            }
+            cfg.genesis_validators = Some(vals);
+        }
         anyhow::ensure!(
             cfg.epoch_length >= 2,
             "simplex.epoch_length must be at least 2"
         );
         Ok(cfg)
+    }
+
+    /// Configuration of epoch 0 derived from the genesis file alone (no `InitChain`): the trust
+    /// root of state sync.
+    pub fn genesis_config(&self, genesis: &Genesis) -> anyhow::Result<EpochConfig> {
+        let validators: Vec<Validator> = match &self.genesis_validators {
+            Some(v) => v
+                .iter()
+                .map(|(k, p)| Validator::new(*k, *p as i64))
+                .collect(),
+            None => genesis
+                .sdk_validators(self.power_reduction as u128)?
+                .into_iter()
+                .map(|(k, p)| Validator::new(k, p))
+                .collect(),
+        };
+        anyhow::ensure!(
+            !validators.is_empty(),
+            "no validators derivable from genesis"
+        );
+        Ok(EpochConfig::new(&validators, self.genesis_registry()))
     }
 
     /// Registry state at genesis.
@@ -404,7 +443,8 @@ impl Read for Registry {
 // Epoch configuration
 // ---------------------------------------------------------------------------------------------
 
-/// Configuration of one epoch: committed in the last block of the previous epoch.
+/// Configuration of one epoch: the state after the previous epoch's last block, certified by the
+/// [`Transition`](crate::transition::Transition) in the epoch's first block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpochConfig {
     /// App validator set (consensus key, voting power > 0), sorted by key.

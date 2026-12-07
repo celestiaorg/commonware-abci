@@ -17,6 +17,7 @@ mod epochs;
 mod evidence;
 mod mempool;
 mod sync;
+mod transition;
 
 use application::{App, Executor, Finalizer, RegistryPool, RegistryState, Shared};
 use block::{Block, MAX_BLOCK_BYTES, MAX_TX_BYTES, MAX_TXS, MAX_VALIDATORS, Scheme};
@@ -148,9 +149,13 @@ struct StartArgs {
     /// Node name reported over RPC.
     #[arg(long, default_value = "abci-simplex")]
     moniker: String,
-    /// State sync from a trusted block (`<height>:<hex block hash>`, e.g. from a trusted RPC's
-    /// `block` endpoint) instead of replaying from genesis. Requires an empty application and
-    /// peers serving snapshots (`snapshot-interval` = epoch length).
+    /// State sync from a snapshot instead of replaying from genesis: validator sets are verified
+    /// epoch by epoch from the genesis validator set. Requires an empty application and peers
+    /// serving snapshots (`snapshot-interval` = epoch length).
+    #[arg(long)]
+    state_sync: bool,
+    /// Optional: start state sync from a trusted block (`<height>:<hex block hash>`) instead of
+    /// genesis (faster on long chains, and immune to long-range attacks). Implies --state-sync.
     #[arg(long)]
     state_sync_trust: Option<String>,
 }
@@ -239,11 +244,45 @@ fn registry_cli(home: &Path, node: &str, action: RegistryCommand) -> anyhow::Res
 }
 
 /// Consensus-specific RPC methods.
-fn rpc_extension(shared: Shared) -> rpc::Extension {
+fn rpc_extension(shared: Shared, marshal: sync::MarshalCell) -> rpc::Extension {
     Arc::new(move |method: String, params: Value| {
         let shared = shared.clone();
+        let marshal = marshal.clone();
         Box::pin(async move {
             match method.as_str() {
+                "simplex_block" => {
+                    let offset = shared.driver.genesis().initial_height - 1;
+                    let Some(h) = params
+                        .get("height")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    else {
+                        return Some(Err("missing height".to_string()));
+                    };
+                    let Some(m) = marshal.get() else {
+                        return Some(Err("not ready".to_string()));
+                    };
+                    let Some(b) = m.get_block(Height::new((h - offset).max(0) as u64)).await else {
+                        return Some(Err(format!("block {h} not available")));
+                    };
+                    let b = b.inner();
+                    Some(Ok(json!({
+                        "height": h,
+                        "epoch": shared.epochs.epoch_of(b.height).get(),
+                        "view": b.view,
+                        "transition": b.transition.as_ref().map(|t| json!({
+                            "epoch": t.epoch,
+                            "app_hash": hex::encode_upper(&t.app_hash),
+                            "signers": t.signatures.len(),
+                            "validators": t.config.validators.len(),
+                        })),
+                        "evidence": b.evidence.iter().map(|inc| json!({
+                            "kind": inc.evidence.kind(),
+                            "epoch": inc.evidence.epoch(),
+                            "view": inc.evidence.view(),
+                            "infraction_height": inc.height.get() as i64 + offset,
+                        })).collect::<Vec<_>>(),
+                    })))
+                }
                 "simplex_submit" => {
                     let res = (|| {
                         let hex_tx = params
@@ -381,7 +420,7 @@ fn start(args: StartArgs) {
             max_tx_bytes: MAX_TX_BYTES,
             mempool_size: 10_000,
             connect_timeout: Duration::from_secs(60),
-            state_sync: trust.is_some(),
+            state_sync: args.state_sync || trust.is_some(),
         })
         .await
         .expect("failed to connect to ABCI application");
@@ -406,6 +445,7 @@ fn start(args: StartArgs) {
             application::init_genesis(&shared).expect("failed to initialize genesis epochs");
         }
 
+        let marshal_cell: sync::MarshalCell = Arc::new(OnceLock::new());
         {
             let driver = driver.clone();
             let cfg = rpc::Config {
@@ -413,7 +453,7 @@ fn start(args: StartArgs) {
                 moniker: args.moniker.clone(),
                 validator: Some(vkey.public_key),
                 version: format!("commonware-abci-simplex/{}", env!("CARGO_PKG_VERSION")),
-                extension: Some(rpc_extension(shared.clone())),
+                extension: Some(rpc_extension(shared.clone(), marshal_cell.clone())),
             };
             tokio::spawn(async move {
                 if let Err(err) = rpc::serve(driver, cfg).await {
@@ -447,8 +487,13 @@ fn start(args: StartArgs) {
         );
         let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
         debug!("stage: network created");
-        let fast = Quota::per_second(NZU32!(1_000));
-        let slow = Quota::per_second(NZU32!(100));
+        // commonware-p2p preallocates each channel's inbound queue at
+        // `max_peers * burst` slots (max_peers ~= (MAX_VALIDATORS + 64) * tracked sets),
+        // and the router mailbox at the sum of all channels. With the default burst
+        // (== rate) a 1000/s channel reserved ~1 GB and a node ~10 GB at startup, so
+        // keep the sustained rates but cap the burst.
+        let fast = Quota::per_second(NZU32!(1_000)).allow_burst(NZU32!(64));
+        let slow = Quota::per_second(NZU32!(100)).allow_burst(NZU32!(16));
         let votes = network.register(VOTES, fast);
         let certificates = network.register(CERTIFICATES, fast);
         let resolver_net = network.register(RESOLVER, slow);
@@ -462,20 +507,17 @@ fn start(args: StartArgs) {
         mempool::start(driver.clone(), mempool_net);
         start_registry_gossip(shared.clone(), registry_net);
         debug!("stage: gossip started");
-        let marshal_cell: sync::MarshalCell = Arc::new(OnceLock::new());
-        let sync_client = sync::start(driver.clone(), marshal_cell.clone(), sync_net);
+        let sync_client = sync::start(shared.clone(), marshal_cell.clone(), sync_net);
+        sync::start_transition_collector(sync_client.clone(), shared.clone());
 
         // ---- State sync -----------------------------------------------------------------------
         let mut synced = None;
         if driver.awaiting_restore() {
-            let (height, hash) = trust.expect("state sync requires a trust point");
             let peers: Vec<_> = bootstrappers.iter().map(|(pk, _)| pk.clone()).collect();
             assert!(!peers.is_empty(), "state sync requires --bootstrappers");
             let _ = oracle.track(0, Set::from_iter_dedup(peers.clone()));
             loop {
-                match sync::state_sync(&sync_client, &peers, &shared, &mut context, height, hash)
-                    .await
-                {
+                match sync::state_sync(&sync_client, &peers, &shared, &mut context, trust).await {
                     Ok(s) => {
                         synced = Some(s);
                         break;

@@ -141,6 +141,44 @@ impl Read for Evidence {
 /// Upper bound on the encoded size of one piece of evidence (two signed votes).
 pub const MAX_EVIDENCE_SIZE: usize = 1 + 2 * (8 + 8 + 8 + 32 + 4 + 64) + 64;
 
+/// Evidence as included in a block, with the consensus height of the double-signed vote.
+///
+/// The height is the one a block proposed in the offending view had (or would have had) on the
+/// canonical chain: one above the closest ancestor proposed in an earlier `(epoch, view)`. The
+/// proposer computes it from the block's ancestry and validators recompute it before voting, so
+/// the application receives the exact infraction height (`Misbehavior.height`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Included {
+    pub evidence: Evidence,
+    pub height: commonware_consensus::types::Height,
+}
+
+impl Write for Included {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.evidence.write(buf);
+        self.height.write(buf);
+    }
+}
+
+impl EncodeSize for Included {
+    fn encode_size(&self) -> usize {
+        self.evidence.encode_size() + self.height.encode_size()
+    }
+}
+
+impl Read for Included {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        Ok(Self {
+            evidence: Evidence::read(buf)?,
+            height: commonware_consensus::types::Height::read(buf)?,
+        })
+    }
+}
+
+/// Upper bound on the encoded size of one [`Included`].
+pub const MAX_INCLUDED_SIZE: usize = MAX_EVIDENCE_SIZE + 10;
+
 /// Rounds of finalize votes kept for late-vote inclusion.
 const MAX_VOTE_ROUNDS: usize = 256;
 

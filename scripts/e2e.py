@@ -12,11 +12,13 @@ Topology: 4 genesis validators with stake 300/300/100/100 (node0-3), 1 genesis f
     alone with node2+node3 down; with only node0 down (3 of 4 validators up but 62.5% of stake)
     the chain halts, and resumes when node0 returns.
  4. On-chain registry: node4 binds its node key with a registry tx, joins with `create-validator`
-    and becomes a signing participant (with its own node key) at an epoch boundary.
+    and becomes a signing participant (with its own node key) in the very next epoch.
  5. Double signing: node3 is restarted in equivocation test mode; honest validators commit the
-    evidence, the SDK slashes, jails and tombstones node3, and it leaves the consensus set.
+    evidence with the exact height of the double-signed vote, the SDK slashes, jails and
+    tombstones node3 at that height, and node3 leaves the consensus set in the next epoch.
  6. State sync: node5 (not in genesis) is admitted as an observer by an on-chain registry tx from a
-    validator, restores an SDK snapshot verified from a trusted block hash, and follows the chain.
+    validator, verifies validator sets from genesis through transition certificates (no trusted
+    hash), restores an SDK snapshot certified by one, and follows the chain.
 """
 import base64
 import json
@@ -172,6 +174,15 @@ def node_key(i):
 def cons_address(i):
     with open(os.path.join(home(i), "config/priv_validator_key.json")) as f:
         return json.load(f)["address"].upper()
+
+
+def epoch_of(h):
+    """Epoch of an ABCI height (initial_height 1): epochs end at multiples of EPOCH."""
+    return 0 if h <= EPOCH else (h - EPOCH - 1) // EPOCH + 1
+
+
+def simplex_block(i, h):
+    return rpc(i, "simplex_block", height=h)["result"]
 
 
 def epoch_info(i=0, epoch=None):
@@ -350,15 +361,14 @@ def phase_join():
                    "commission-max-change-rate": "0.01", "min-self-delegation": "1"}, f)
     h, code, raw = tx(["staking", "create-validator", vfile], 0, "val4", home(4))
     check(tx_ok(0, h), "node4 create-validator committed (power 100)")
-
-    def joined():
-        info = epoch_info(0)
-        v = {x["consensus_key"]: x for x in info["validators"]}.get(cons_key(4))
-        return v is not None and v["node_key"] == node_key(4) and v["power"] == 100
-    ok = wait_until(joined, 3 * EPOCH * 2 + 30, "node4 in set")
-    info = epoch_info(0)
-    check(ok, f"node4 is a participant of epoch {info['epoch']} identified by its node key "
-              f"(total power {info['total_power']})")
+    at = int(rpc(0, "tx", hash="0x" + h)["result"]["height"])
+    e = epoch_of(at)
+    wait_until(lambda: epoch_info(0)["current_epoch"] >= e + 1, 2 * EPOCH + 30, "next epoch")
+    info = epoch_info(0, e + 1)
+    v = {x["consensus_key"]: x for x in info["validators"]}.get(cons_key(4))
+    check(v is not None and v["node_key"] == node_key(4) and v["power"] == 100,
+          f"create-validator at height {at} (epoch {e}) takes effect in the next epoch {e + 1}: "
+          f"node4 participates with its node key (total power {info['total_power']})")
     ok, a, b = progress([0, 1, 2, 3, 4], 10, 60)
     # A certificate only needs > 2/3 of the stake, so look at a window of blocks.
     hits = sum(cons_address(4) in signed_addresses(0, h)[0] for h in range(a + 1, b + 1))
@@ -370,6 +380,7 @@ def phase_double_sign():
     valoper3 = sh(SIMD, "keys", "show", "val3", "--bech", "val", "-a", *KR, "--home", home(3)).strip()
     before = json.loads(sh(SIMD, "q", "staking", "validator", valoper3, *node(0), "-o", "json"))
     tokens0 = int(find(before, "tokens"))
+    h0 = height(0)
     sh(DEVNET_SH, "stop-node", "3")
     sh(DEVNET_SH, "start-node", "3", env=dict(ENV, ABCI_SIMPLEX_TEST_EQUIVOCATE="1"))
     log("restarted node3 in equivocation test mode")
@@ -392,10 +403,24 @@ def phase_double_sign():
     evidence = sum(grep_log(i, "submitted duplicate-vote evidence") for i in (0, 1, 2))
     check(evidence > 0, "duplicate-vote evidence was committed in a block and passed to the app")
 
-    def removed():
-        return cons_key(3) not in {x["consensus_key"] for x in epoch_info(0)["validators"]}
-    ok = wait_until(removed, 3 * EPOCH * 2 + 30, "removal")
-    check(ok, f"node3 removed from the consensus set at epoch {epoch_info(0)['epoch']}")
+    # Exact infraction height: the block the double-signed view produced on the canonical chain.
+    inc_h, evs = next((h, b["evidence"]) for h in range(h0, height(0) + 1)
+                      for b in [simplex_block(0, h)] if b["evidence"])
+    ev = evs[0]
+    ih = ev["infraction_height"]
+    at, before = simplex_block(0, ih), simplex_block(0, ih - 1)
+    exact = (at["epoch"], at["view"]) >= (ev["epoch"], ev["view"]) > (before["epoch"], before["view"])
+    sdk = json.loads(sh(SIMD, "q", "evidence", "list", *node(0), "-o", "json"))
+    sdk_heights = sorted(int(find(e, "height")) for e in sdk.get("evidence", []))
+    check(exact and ih <= inc_h and sdk_heights[:1] == [ih],
+          f"infraction height {ih} is the block of the double-signed view (epoch {ev['epoch']}, view "
+          f"{ev['view']}), not the including block {inc_h}; x/evidence recorded height {sdk_heights}")
+
+    e = epoch_of(inc_h)
+    wait_until(lambda: epoch_info(0)["current_epoch"] >= e + 1, 2 * EPOCH + 30, "next epoch")
+    removed = cons_key(3) not in {x["consensus_key"] for x in epoch_info(0, e + 1)["validators"]}
+    check(removed, f"node3 jailed at height {inc_h} (epoch {e}) is out of the consensus set in the "
+                   f"next epoch {e + 1}")
     sh(DEVNET_SH, "stop-node", "3")
     ok, a, b = progress([0, 1, 2, 4], 3, 60)
     check(ok, f"chain continues without node3 ({a} -> {b})")
@@ -412,17 +437,16 @@ def phase_state_sync():
     ok = wait_until(lambda: k5 in epoch_info(0)["observers"], 3 * EPOCH * 2 + 30, "observer")
     check(ok, f"node5 admitted as an observer by a validator's registry tx (epoch {epoch_info(0)['epoch']})")
 
-    trust_h = EPOCH + 5
-    trust_hash = rpc(0, "block", height=trust_h)["result"]["block_id"]["hash"]
-    sh(DEVNET_SH, "start-node", "5", "--state-sync-trust", f"{trust_h}:{trust_hash}")
-    log(f"started node5 with --state-sync-trust {trust_h}:{trust_hash[:16]}...")
+    sh(DEVNET_SH, "start-node", "5", "--state-sync")
+    log("started node5 with --state-sync (no trusted hash)")
     ok = wait_until(lambda: height(5) >= height(0) - 1 and height(5) > 0, 180, "node5 sync")
     check(ok, f"node5 state-synced and follows the chain (height {height(5)})")
     earliest = int(rpc(5, "status")["result"]["sync_info"]["earliest_block_height"])
     check(earliest > EPOCH and grep_log(5, "state sync: snapshot restored") == 1,
           f"node5 restored a snapshot at height {earliest} instead of replaying from genesis")
-    check(grep_log(5, "restored app hash matches the finalized attestation") == 1
-          or grep_log(5, "state sync complete") == 1, "restored state verified against finalized attestations")
+    check(grep_log(5, "trust root is the genesis validator set") >= 1
+          and grep_log(5, "restored app hash matches the transition certificate") == 1,
+          "node5 verified validator sets from genesis and the snapshot against a transition certificate")
     progress([0, 5], 3, 60)
     common = min(height(i) for i in (0, 1, 2, 4, 5))
     bad, hs = compare_app_hashes([0, 1, 2, 4, 5], common, start=earliest)
@@ -451,6 +475,11 @@ def main():
     bad, hs = compare_app_hashes(live, common)
     check(bad is None, f"final: identical app hash on nodes {live} for heights 1..{common}"
           + ("" if bad is None else f" (diverged at {bad}: {hs})"))
+    cur = epoch_info(0)["current_epoch"]
+    certs = [simplex_block(0, e * EPOCH + 1)["transition"] for e in range(1, cur + 1)]
+    check(all(c and c["epoch"] == e for e, c in zip(range(1, cur + 1), certs)),
+          f"every epoch start (1..{cur}) carries a transition certificate "
+          f"(signers: {[c and c['signers'] for c in certs]})")
     vals = json.loads(sh(SIMD, "q", "staking", "validators", *node(0), "-o", "json"))["validators"]
     jailed = sorted(v["description"]["moniker"] for v in vals if v.get("jailed"))
     check(jailed == ["node3"], f"only the double-signer is jailed (jailed: {jailed}); honest light "

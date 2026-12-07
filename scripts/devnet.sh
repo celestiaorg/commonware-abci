@@ -38,7 +38,7 @@ make_home() {
   # Only the ABCI server runs: no gRPC/REST servers (they would need distinct ports).
   sed -i '/^\[grpc\]/,/^\[/ s/^enable = true/enable = false/' "$home/config/app.toml"
   sed -i '/^\[api\]/,/^\[/ s/^enable = true/enable = false/' "$home/config/app.toml"
-  # State-sync snapshots at epoch configuration heights.
+  # State-sync snapshots at epoch boundaries (certified by transition certificates).
   sed -i "s/^snapshot-interval = .*/snapshot-interval = $EPOCH_LENGTH/" "$home/config/app.toml"
   sed -i "s/^snapshot-keep-recent = .*/snapshot-keep-recent = 2/" "$home/config/app.toml"
 }
@@ -110,18 +110,34 @@ add_node() {
   echo "added node$i account=$addr node_key=$("$NODE" show-node-key --home "$DEVNET/val$i")"
 }
 
+# Each process runs in its own systemd scope with a hard memory cap, so a runaway
+# node is OOM-killed alone instead of taking down the desktop session (and
+# whatever app launched the devnet). Override with NODE_MEM_MAX / SIMD_MEM_MAX,
+# or set MEM_CAP=0 to disable.
+NODE_MEM_MAX=${NODE_MEM_MAX:-3G}
+SIMD_MEM_MAX=${SIMD_MEM_MAX:-3G}
+capped() {
+  local max=$1
+  shift
+  if [ "${MEM_CAP:-1}" != "0" ] && command -v systemd-run >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet -p MemoryMax="$max" -p MemorySwapMax=0 "$@"
+  else
+    exec "$@"
+  fi
+}
+
 start_node() {
   local i=$1
   shift
   home="$DEVNET/val$i"
-  "$SIMD" start --home "$home" --with-comet=false --transport socket \
+  capped "$SIMD_MEM_MAX" "$SIMD" start --home "$home" --with-comet=false --transport socket \
     --address "tcp://127.0.0.1:$(abci_port "$i")" >>"$home/simd.log" 2>&1 &
   echo $! >"$home/simd.pid"
   extra=("$@")
   if [ "$i" -ne 0 ]; then
     extra+=(--bootstrappers "$("$NODE" show-node-key --home "$DEVNET/val0")@127.0.0.1:$(p2p_port 0)")
   fi
-  "$NODE" start --home "$home" --abci "tcp://127.0.0.1:$(abci_port "$i")" \
+  capped "$NODE_MEM_MAX" "$NODE" start --home "$home" --abci "tcp://127.0.0.1:$(abci_port "$i")" \
     --p2p "127.0.0.1:$(p2p_port "$i")" --rpc "127.0.0.1:$(rpc_port "$i")" \
     --moniker "node$i" "${extra[@]}" >>"$home/node.log" 2>&1 &
   echo $! >"$home/node.pid"
