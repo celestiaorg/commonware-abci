@@ -6,7 +6,7 @@ members = ["abci", "simplex"]
 edition = "2024"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/commonwarexyz/monorepo"
+repository = "https://github.com/Ferret-san/commonware-abci"
 
 [workspace.dependencies]
 commonware-abci = { path = "abci" }

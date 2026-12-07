@@ -205,3 +205,8 @@ Call `commonware_abci::Driver`:
 - **Validator changes wait for the epoch boundary.** They take effect at the next epoch, not the next block as in CometBFT. Use a shorter `epoch_length` for faster changes, at the cost of more transition certificates.
 - **Outgoing validators must sign the transition.** Validators holding more than 2/3 of the outgoing stake must still be online right after the last block of their epoch to sign it. In CometBFT, departing validators likewise keep signing until their removal takes effect.
 - **Vendored Commonware patch.** Stake weights and separate signing keys need about 200 lines in two Commonware crates. They should be upstreamed; until then, Commonware updates mean rebasing [`vendor/weighted-quorum.patch`](vendor/weighted-quorum.patch).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+The vendored crates in `vendor/` are © Commonware, Inc., under the same dual license (their license files are in each crate directory).
