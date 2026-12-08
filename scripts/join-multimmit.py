@@ -2,7 +2,7 @@
 """Multimmit devnet: node6 (full node) binds its node key, joins with create-validator, and
 produces in the next epoch; then node5 unbonds and leaves the next epoch."""
 import json, os, subprocess, sys, time, urllib.request
-ROOT = os.path.expanduser("~/repos/commonware-abci")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMD = ROOT + "/build/simd"; NODE = ROOT + "/multimmit/target/release/abci-multimmit"; D = ROOT + "/.devnet"
 KR = ["--keyring-backend", "test"]; CID = "simplex-devnet-1"; EPOCH = 20
 def sh(*a): return subprocess.run(a, capture_output=True, text=True, check=True).stdout

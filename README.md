@@ -13,7 +13,10 @@ Run a Cosmos SDK chain (or any ABCI application) on [Commonware](https://github.
 └────────────────────────────────────────────────────────┘        └──────────────────────┘
 ```
 
-In ABCI, the **application is the server** (the SDK listens on `:26658`) and the **consensus engine is the client**. This repo is the consensus side: a consensus-agnostic ABCI layer, and a simplex implementation built on it.
+In ABCI, the **application is the server** (the SDK listens on `:26658`) and the **consensus engine is the client**. This repo is the consensus side: a consensus-agnostic ABCI layer, with two engines built on it:
+
+- **`abci-simplex`**: Commonware simplex. It is stake-weighted and supports epochs, double-sign slashing and state sync, and is tested end to end.
+- **`abci-multimmit`** (experimental): Commonware **Multimmit**, where every validator runs its own producer chain in parallel. Multimmit is not released yet; see [multimmit/README.md](multimmit/README.md) for how to run it and its limitations. Commonware has no Minimmit implementation, so there is no Minimmit engine.
 
 ## Layout
 
@@ -21,10 +24,12 @@ In ABCI, the **application is the server** (the SDK listens on `:26658`) and the
 |---|---|
 | `abci/` (`commonware-abci`) | Generic layer with no Commonware dependency. It provides: <br>• the ABCI socket client (CometBFT v0.38 wire format, which v0.40 keeps compatible), including the snapshot calls<br>• genesis, validator key and node key parsing<br>• `Driver`: handshake, mempool, `PrepareProposal` and execution (with `decided_last_commit` and `misbehavior`), validator-set history, snapshot restore<br>• a persistent redb index with a CometBFT event-query engine<br>• a CometBFT-compatible RPC over HTTP and websocket, with a hook for engine-specific methods |
 | `simplex/` (`abci-simplex` binary) | Commonware simplex plus marshal, wired to the `Driver`: block format, epochs and stake weights, the consensus registry, evidence, state sync, and tx/registry gossip. |
+| `multimmit/` (`abci-multimmit` binary) | Experimental Multimmit engine on the same `Driver`. It is a separate cargo workspace pinned to an unreleased Commonware commit, and has its own vendored `commonware-cryptography` (signing-keys patch). See [multimmit/README.md](multimmit/README.md). |
 | `vendor/` | `commonware-cryptography` and `commonware-consensus` 2026.11.0 with a small patch for stake-weighted quorums and separate signing keys ([vendor/README.md](vendor/README.md)). |
 | `scripts/build-simd.sh` | Builds the SDK reference chain `simd`. Defaults to v0.53.4; set `SDK_VERSION=v0.55.1` for the newer one. |
-| `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each). Also adds nodes after genesis. |
-| `scripts/e2e.py` | End-to-end test (see below). |
+| `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each, or `abci-multimmit` with `ENGINE=multimmit`). Also adds nodes after genesis. |
+| `scripts/e2e.py` | End-to-end test of simplex (see below). |
+| `scripts/smoke-multimmit.py`, `scripts/join-multimmit.py` | Multimmit devnet tests: tx ordering and app-hash agreement; validators joining and leaving across epochs. |
 
 ## Quick start
 
@@ -37,6 +42,17 @@ scripts/devnet.sh start               # 4 validators (power 300/300/100/100) + 1
 build/simd tx bank send alice <addr> 100stake --chain-id simplex-devnet-1 \
   --keyring-backend test --home .devnet/val0 --node tcp://127.0.0.1:26657 --yes
 curl -s localhost:26657/simplex_epoch          # current validator set, node keys, observers
+scripts/devnet.sh stop
+```
+
+Multimmit (needs ≥ 6 validators; details in [multimmit/README.md](multimmit/README.md)):
+
+```sh
+(cd multimmit && cargo build --release)          # -> multimmit/target/release/abci-multimmit
+export ENGINE=multimmit N=6 F=1 STAKES=100,100,100,100,100,100
+scripts/devnet.sh start                          # 6 validators + 1 full node
+python3 scripts/smoke-multimmit.py               # txs via every node, app-hash agreement
+curl -s localhost:26657/multimmit_epoch          # validators = producer chains
 scripts/devnet.sh stop
 ```
 
@@ -199,6 +215,9 @@ Call `commonware_abci::Driver`:
 - Write the index before `Commit`, never after.
 
 ## Remaining limitations
+
+These apply to `abci-simplex`. For `abci-multimmit`'s limitations (no double-sign slashing, equal votes instead of stake weights, no downtime slashing, no cross-epoch catch-up or state sync), see [multimmit/README.md](multimmit/README.md#limitations).
+
 
 - **No IBC light client.** The RPC doesn't serve CometBFT light-client headers or commits, so IBC relayers won't work. A simplex light client could reuse the same epoch-hopping verification that state sync uses.
 - **Long-range attacks on genesis-rooted state sync.** As with any proof-of-stake light client that follows validator sets from genesis, a syncing node trusts that old validators don't collude after unbonding. `--state-sync-trust` removes that assumption.

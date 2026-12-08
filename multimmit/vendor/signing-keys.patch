@@ -1,0 +1,272 @@
+diff --git a/src/certificate.rs b/src/certificate.rs
+index becc8b1..de4f007 100644
+--- a/src/certificate.rs
++++ b/src/certificate.rs
+@@ -500,6 +500,16 @@ pub trait Scheme: Verifier {
+     /// Schemes where individual signatures can be safely reported as fault evidence should
+     /// return `true`.
+     fn is_attributable() -> bool;
++
++    /// Whether `signers` carry enough voting power to form a certificate.
++    ///
++    /// The default counts signers against the [`Faults`](commonware_utils::Faults) quorum of the
++    /// participant set (every participant has one vote). Weighted schemes override this
++    /// (`commonware-abci` patch: stake-weighted quorums).
++    fn has_quorum(&self, signers: &mut dyn Iterator<Item = Participant>) -> bool {
++        let quorum = commonware_utils::ordered::Quorum::quorum::<Self::Faults>(self.participants());
++        signers.count() >= Widen::widen(quorum)
++    }
+ }
+ 
+ /// Verifies pending attestations before assembling them with verified attestations.
+diff --git a/src/ed25519/certificate/mod.rs b/src/ed25519/certificate/mod.rs
+index d306ee0..f0c2aea 100644
+--- a/src/ed25519/certificate/mod.rs
++++ b/src/ed25519/certificate/mod.rs
+@@ -22,7 +22,7 @@ use crate::{
+ #[commonware_macros::stability(ALPHA)]
+ use alloc::vec;
+ #[cfg(not(feature = "std"))]
+-use alloc::{collections::BTreeSet, vec::Vec};
++use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+ use bytes::{BufMut, Bytes};
+ use commonware_codec::{
+     Buf, EncodeSize, Error, FixedSize, Read, ReadRangeExt, Write, types::lazy::Lazy,
+@@ -35,7 +35,7 @@ use commonware_utils::{
+ };
+ use rand_core::CryptoRng;
+ #[cfg(feature = "std")]
+-use std::collections::BTreeSet;
++use std::{collections::BTreeSet, sync::Arc};
+ 
+ /// Generic Ed25519 signing scheme implementation.
+ ///
+@@ -50,6 +50,15 @@ pub struct Generic<N: Namespace> {
+     pub signer: Option<(Participant, PrivateKey)>,
+     /// Pre-computed namespace(s) for this subject type.
+     pub namespace: N,
++    /// Optional voting weights aligned with `participants` (`commonware-abci` patch). When set,
++    /// a certificate requires signers holding strictly more than 2/3 of the total weight
++    /// (identical to the count-based `N3f1` quorum when all weights are equal).
++    pub weights: Option<Arc<[u64]>>,
++    /// Optional signing keys aligned with `participants` (`commonware-abci` patch). Participants
++    /// are identified by their network keys (simplex requires the p2p sender of a vote to be its
++    /// signer) while votes are signed with a separate consensus key, like the `BiMap` used by the
++    /// BLS multisig scheme. Defaults to the participant keys.
++    pub signing_keys: Option<Arc<[PublicKey]>>,
+ }
+ 
+ impl<N: Namespace> Generic<N> {
+@@ -67,6 +76,8 @@ impl<N: Namespace> Generic<N> {
+             participants,
+             signer: Some(signer),
+             namespace: N::derive(namespace),
++            weights: None,
++            signing_keys: None,
+         })
+     }
+ 
+@@ -76,6 +87,84 @@ impl<N: Namespace> Generic<N> {
+             participants,
+             signer: None,
+             namespace: N::derive(namespace),
++            weights: None,
++            signing_keys: None,
++        }
++    }
++
++    /// Creates a scheme whose participants (identities) sign with separate `signing_keys`
++    /// (aligned with `participants`). Acts as a signer if `private_key` is one of the signing keys.
++    ///
++    /// # Panics
++    ///
++    /// Panics if the number of signing keys does not match the participants.
++    pub fn with_signing_keys(
++        namespace: &[u8],
++        participants: Set<PublicKey>,
++        signing_keys: Vec<PublicKey>,
++        private_key: Option<PrivateKey>,
++    ) -> Self {
++        assert_eq!(
++            signing_keys.len(),
++            participants.len(),
++            "one signing key per participant"
++        );
++        let signer = private_key.and_then(|key| {
++            let public = key.public_key();
++            signing_keys
++                .iter()
++                .position(|k| *k == public)
++                .map(|i| (Participant::from_usize(i), key))
++        });
++        Self {
++            participants,
++            signer,
++            namespace: N::derive(namespace),
++            weights: None,
++            signing_keys: Some(signing_keys.into()),
++        }
++    }
++
++    /// Key that verifies the signatures of participant `index`.
++    pub fn signing_key(&self, index: Participant) -> Option<&PublicKey> {
++        match &self.signing_keys {
++            Some(keys) => keys.get(usize::try_from(index.get()).ok()?),
++            None => self.participants.key(index),
++        }
++    }
++
++    /// Assign voting weights (aligned with `participants`, each > 0).
++    ///
++    /// # Panics
++    ///
++    /// Panics if the number of weights does not match the participants or a weight is zero.
++    pub fn with_weights(mut self, weights: Vec<u64>) -> Self {
++        assert_eq!(
++            weights.len(),
++            self.participants.len(),
++            "one weight per participant"
++        );
++        assert!(weights.iter().all(|w| *w > 0), "weights must be positive");
++        self.weights = Some(weights.into());
++        self
++    }
++
++    /// Whether `signers` form a quorum: more than 2/3 of the total weight if weighted, otherwise
++    /// the `F` quorum of the participant count.
++    pub fn has_quorum<F: commonware_utils::Faults>(
++        &self,
++        signers: impl Iterator<Item = Participant>,
++    ) -> bool {
++        match &self.weights {
++            Some(weights) => {
++                let total: u128 = weights.iter().map(|w| *w as u128).sum();
++                let signed: u128 = signers
++                    .filter_map(|s| weights.get(usize::try_from(s.get()).ok()?))
++                    .map(|w| *w as u128)
++                    .sum();
++                signed * 3 > total * 2
++            }
++            None => signers.count() >= Widen::widen(self.participants.quorum::<F>()),
+         }
+     }
+ 
+@@ -108,7 +197,7 @@ impl<N: Namespace> Generic<N> {
+     where
+         S: Scheme<Signature = Ed25519Signature>,
+     {
+-        let Some(public_key) = self.participants.key(attestation.signer) else {
++        let Some(public_key) = self.signing_key(attestation.signer) else {
+             return false;
+         };
+         let Some(signature) = attestation.signature.get() else {
+@@ -143,7 +232,7 @@ impl<N: Namespace> Generic<N> {
+         let mut candidates = Vec::with_capacity(attestations.size_hint().0);
+ 
+         for attestation in attestations {
+-            let Some(public_key) = self.participants.key(attestation.signer) else {
++            let Some(public_key) = self.signing_key(attestation.signer) else {
+                 invalid.insert(attestation.signer);
+                 continue;
+             };
+@@ -207,8 +296,13 @@ impl<N: Namespace> Generic<N> {
+         // Sort the signatures by signer index.
+         entries.sort_by_key(|(signer, _)| *signer);
+         let (signer, signatures): (Vec<Participant>, Vec<_>) = entries.into_iter().unzip();
+-        let signers = Signers::try_from((&self.participants, signer))?
+-            .require(self.participants.quorum::<S::Faults>())?;
++        let signers = Signers::try_from((&self.participants, signer))?;
++        if !self.has_quorum::<S::Faults>(signers.iter()) {
++            return Err(AssemblyError::InsufficientAttestations(
++                self.participants.quorum::<S::Faults>(),
++                u32::try_from(signers.count()).expect("signer count exceeds u32::MAX"),
++            ));
++        }
+         let signatures = signatures.into_iter().map(Lazy::from).collect();
+ 
+         Ok(Certificate {
+@@ -229,13 +323,13 @@ impl<N: Namespace> Generic<N> {
+     ) -> Option<(&'a [u8], Bytes)> {
+         if certificate.signers.len() != self.participants.len()
+             || certificate.signers.count() != certificate.signatures.len()
+-            || certificate.signers.count() < Widen::widen(self.participants.quorum::<S::Faults>())
++            || !self.has_quorum::<S::Faults>(certificate.signers.iter())
+         {
+             return None;
+         }
+ 
+         for (signer, signature) in certificate.signers.iter().zip(&certificate.signatures) {
+-            stage(self.participants.key(signer)?, signature.get()?);
++            stage(self.signing_key(signer)?, signature.get()?);
+         }
+ 
+         Some((subject.namespace(&self.namespace), subject.message()))
+@@ -385,7 +479,8 @@ impl<N: Namespace> Generic<N> {
+                 self.participants.len(),
+                 item,
+                 |signer, subject, signature| {
+-                    let Some(public_key) = self.participants.key(signer) else {
++                    // commonware-abci patch: verify against the signing key, not the identity.
++                    let Some(public_key) = self.signing_key(signer) else {
+                         return false;
+                     };
+                     entries.push((messages.len(), public_key, signature));
+@@ -621,6 +716,44 @@ macro_rules! impl_certificate_ed25519 {
+                 }
+             }
+ 
++            /// Participants identified by `participants` (network keys) that sign with
++            /// `signing_keys` (aligned). Signs if `private_key` is one of the signing keys.
++            pub fn with_signing_keys(
++                namespace: &[u8],
++                participants: commonware_utils::ordered::Set<$crate::ed25519::PublicKey>,
++                signing_keys: Vec<$crate::ed25519::PublicKey>,
++                private_key: Option<$crate::ed25519::PrivateKey>,
++            ) -> Self {
++                Self {
++                    generic: $crate::ed25519::certificate::Generic::with_signing_keys(
++                        namespace,
++                        participants,
++                        signing_keys,
++                        private_key,
++                    ),
++                    member: None,
++                }
++            }
++
++            /// Key verifying the signatures of participant `index`.
++            pub fn signing_key(
++                &self,
++                index: commonware_utils::Participant,
++            ) -> Option<&$crate::ed25519::PublicKey> {
++                self.generic.signing_key(index)
++            }
++
++            /// Assign stake weights (aligned with the participant order).
++            pub fn with_weights(mut self, weights: Vec<u64>) -> Self {
++                self.generic = self.generic.with_weights(weights);
++                self
++            }
++
++            /// Voting weights, if this scheme is weighted.
++            pub fn weights(&self) -> Option<&[u64]> {
++                self.generic.weights.as_deref()
++            }
++
+             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
+             /// its own place in the participant set.
+             ///
+@@ -789,6 +922,13 @@ macro_rules! impl_certificate_ed25519 {
+             fn is_attributable() -> bool {
+                 $crate::ed25519::certificate::Generic::<$namespace>::is_attributable()
+             }
++
++            fn has_quorum(
++                &self,
++                signers: &mut dyn Iterator<Item = commonware_utils::Participant>,
++            ) -> bool {
++                self.generic.has_quorum::<$faults>(signers)
++            }
+         }
+ 
+         #[cfg(not(any(

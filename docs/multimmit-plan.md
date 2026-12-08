@@ -1,8 +1,8 @@
 # Multimmit integration plan (abci-multimmit)
 
 Pinned upstream: commonwarexyz/monorepo branch cl/multimmit @ aaa1b89a513eea51d4e2ed83cc7c7ec6dcb2a3b9
-(draft PR #4995). Local worktree: ~/.hermes/cache/scratch/mm (builds with rust 1.95; example
-log-multimmit runs: 6 nodes, ~14 views/s).
+(draft PR #4995). Builds with rust 1.95; upstream example `examples/log-multimmit` needs 6 nodes.
+User-facing docs: multimmit/README.md.
 
 Layout: `multimmit/` = separate cargo workspace (root Cargo.toml `exclude = ["multimmit"]`),
 depends on `../abci` (no commonware deps) + commonware crates by git rev. simplex stays on 2026.11.0.
@@ -33,7 +33,8 @@ M3 [DONE] epochs: engine+marshal per epoch, new genesis facts per epoch; epoch e
    epoch-e outputs after the last sealed block are discarded (txs stay in mempool);
    transition certs in producer bodies (first ABCI block of e+1 sealed only once a batch carries a valid one);
    registry, separate consensus keys (port signing_keys patch to ed25519 certificate macro).
-M4 evidence (multimmit equivocation activities), decided_last_commit (attestations in bodies),
+M4 [DEFERRED by user, documented as limitations: double-sign evidence; stake weights is M2]
+   evidence (multimmit equivocation activities), decided_last_commit (attestations in bodies),
    state sync (marshal floor_at/install_floor + transition certs), e2e parity, README.
 
 ## Status notes

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Quick Multimmit devnet smoke test: tx burst from one account + txs via other nodes."""
 import json, os, subprocess, sys, time, urllib.request
-ROOT = os.path.expanduser("~/repos/commonware-abci")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMD = os.path.join(ROOT, "build/simd"); D = os.path.join(ROOT, ".devnet"); H0 = D + "/val0"
 KR = ["--keyring-backend", "test"]; CID = "simplex-devnet-1"; NODES = int(os.environ.get("NODES", "6"))
 def sh(*a): return subprocess.run(a, capture_output=True, text=True, check=True).stdout
