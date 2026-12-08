@@ -2,6 +2,9 @@
 
 Run a Cosmos SDK chain (or any ABCI application) on [Commonware](https://github.com/commonwarexyz/monorepo) consensus instead of CometBFT. Tested with the SDK's reference chain `simd` (v0.53.4, v0.55.1) and with **[celestia-app](#running-celestia-app)** (v11.0.0).
 
+> [!WARNING]
+> **Experimental and unaudited.** This code has not been security audited and is not ready for production. Use it for research, testing and local devnets only, and not on any network that secures real value. Interfaces, wire formats and on-disk formats may change without notice. It is provided as is, without warranty of any kind.
+
 ```
  abci-simplex (Rust)                                                simd (Go)
 ┌────────────────────────────────────────────────────────┐        ┌──────────────────────┐
