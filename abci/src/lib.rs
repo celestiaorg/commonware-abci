@@ -22,6 +22,8 @@
 pub mod client;
 pub mod driver;
 pub mod genesis;
+pub mod grpc;
+pub mod light;
 pub mod proto_wire;
 pub mod query;
 pub mod rpc;

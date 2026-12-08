@@ -15,6 +15,7 @@ mod byzantine;
 mod config;
 mod epochs;
 mod evidence;
+mod light;
 mod mempool;
 mod sync;
 mod transition;
@@ -65,7 +66,7 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 
-const NAMESPACE: &[u8] = b"_COMMONWARE_ABCI_SIMPLEX_";
+pub(crate) const NAMESPACE: &[u8] = b"_COMMONWARE_ABCI_SIMPLEX_";
 const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1024);
 const IO_BUFFER: NonZeroUsize = NZUsize!(1024 * 1024);
 const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(4096);
@@ -146,6 +147,11 @@ struct StartArgs {
     /// CometBFT-compatible RPC listen address.
     #[arg(long, default_value = "127.0.0.1:26657")]
     rpc: SocketAddr,
+    /// Serve celestia-core's gRPC BlockAPI (and the Commonware light-client proofs) here, for
+    /// celestia-node bridges. Point the app's `config.toml` `rpc.grpc_laddr` at it: celestia-app
+    /// proxies BlockAPI from its own gRPC port to that address.
+    #[arg(long)]
+    grpc: Option<SocketAddr>,
     /// Node name reported over RPC.
     #[arg(long, default_value = "abci-simplex")]
     moniker: String,
@@ -458,6 +464,20 @@ fn start(args: StartArgs) {
             tokio::spawn(async move {
                 if let Err(err) = rpc::serve(driver, cfg).await {
                     error!(?err, "RPC server failed");
+                }
+            });
+        }
+        if let Some(listen) = args.grpc {
+            let driver = driver.clone();
+            let cfg = commonware_abci::grpc::Config {
+                listen,
+                moniker: args.moniker.clone(),
+                validator: Some(vkey.public_key),
+                source: light::source(shared.clone(), marshal_cell.clone()),
+            };
+            tokio::spawn(async move {
+                if let Err(err) = commonware_abci::grpc::serve(driver, cfg).await {
+                    error!(?err, "gRPC BlockAPI server failed");
                 }
             });
         }

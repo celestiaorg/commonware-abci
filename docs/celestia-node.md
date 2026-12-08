@@ -1,0 +1,88 @@
+# celestia-node on abci-simplex
+
+celestia-node bridge and light nodes run against a celestia-app chain finalized by
+`abci-simplex`, with **light nodes verifying Commonware finalization certificates** and
+sampling data squares as usual. This needs the `commonware` branch of celestia-node (based on
+v0.36.0, which pins celestia-app v11.0.0). Design and wire formats are in
+[celestia-node-plan.md](celestia-node-plan.md).
+
+## Run it
+
+```sh
+# celestia-node with Commonware header verification
+git clone -b commonware <celestia-node fork> ../celestia-node
+(cd ../celestia-node && go build -o build/celestia ./cmd/celestia)
+
+scripts/build-celestia-app.sh && cargo build --release
+APP=celestia scripts/devnet.sh start           # node0 serves BlockAPI on 127.0.0.1:9098
+CELESTIA=../celestia-node/build/celestia scripts/celestia-node.sh start
+CELESTIA=../celestia-node/build/celestia scripts/celestia-node.sh status
+#   bridge: head 637, DAS sampled 637 of 637
+#   light: head 637, DAS sampled 637 of 637
+python3 scripts/da-light.py                     # blobs + a validator-set change, checked on the light node
+CELESTIA=../celestia-node/build/celestia scripts/celestia-node.sh stop
+APP=celestia scripts/devnet.sh stop
+```
+
+`celestia-node.sh` uses a custom network (`CELESTIA_CUSTOM=simplex-devnet-1:<hash of block 1>`)
+and runs:
+
+- a **bridge**: `celestia bridge start --core.ip 127.0.0.1 --core.port 9090
+  --core.commonware 127.0.0.1:9098`. Blocks come through celestia-app's gRPC port (celestia-app
+  proxies celestia-core's BlockAPI to `rpc.grpc_laddr`, where `abci-simplex --grpc` listens);
+  `--core.commonware` is where the bridge fetches each height's Commonware proof.
+- a **light node** that syncs headers from the bridge over libp2p (`127.0.0.1:2121`), verifies
+  them, samples every square and serves `blob.GetAll` with share proofs.
+
+`APP=celestia scripts/devnet.sh` sets up node *i* with the app's gRPC on `9090+10i`,
+`rpc.grpc_laddr = tcp://127.0.0.1:9098+10i` and `abci-simplex --grpc 127.0.0.1:9098+10i`.
+
+## What is checked (`scripts/da-light.py`)
+
+- PayForBlobs of 3 KB, 200 KB + 50 KB and 1 MB: the light node's header at each height carries a
+  Commonware proof and the chain's data root; DAS samples through it with no failures;
+  `blob.GetAll` on the light node returns the exact blob bytes (squares 4, 32, 64).
+- A delegation changes the validator set at the next epoch: the light node accepts the epoch's
+  first header (new set, certified by the transition certificate of the previous epoch's
+  validators) and keeps sampling.
+
+In the celestia-node fork:
+
+- `go test ./header -run Commonware`: 45 recorded devnet headers (2 epoch transitions) validate
+  and chain; a self-consistent header signed by a forged validator set passes `Validate` but is
+  rejected by `Verify`; forged and under-signed transition certificates are rejected; a header
+  without its proof is rejected.
+- `CW_CORE=127.0.0.1:9090 CW_LIGHT=127.0.0.1:9098 go test ./core -run TestCommonwareLive`: every
+  header of a live devnet (hundreds of heights, 20 epoch transitions) is built with the bridge's
+  real fetcher and constructor, round-trips the wire format, validates and chains; tampering with
+  the data hash, time, parent, a signature, the signer set, the proof's view or header bytes, or
+  the height is rejected.
+- celestia-node's existing `header`, `core` and `nodebuilder/core` suites pass unchanged
+  (Tendermint chains are verified exactly as before).
+
+## Trust model
+
+A light node trusts the header at height 1 (its hash is the custom network's genesis hash), like
+any celestia light node trusts its genesis or a trusted hash. From there:
+
+- Each header's commit carries the simplex finalization certificate's ed25519 signatures. They are
+  over simplex's finalize vote for the block digest, `sha256(light header)`; the light header binds
+  the height, time, parent, proposer and **data root**. Signers must hold more than 2/3 of the
+  epoch's voting power.
+- Validator sets change only between epochs, through transition certificates signed by more than
+  2/3 of the previous epoch's power. `NextValidatorsHash` (not certified) is never trusted.
+- Skipping verification (non-adjacent headers in a later epoch) uses Tendermint's trusting rule:
+  more than 1/3 of the trusted set's power must have signed; otherwise the syncer falls back to
+  sequential verification.
+
+## Limitations
+
+- **Fork.** Header verification lives on a celestia-node branch; stock celestia-node rejects these
+  headers (they are not Tendermint commits).
+- **App hash.** Headers' `AppHash` is not certified for light clients (celestia-node's DA path
+  does not use it). Block attestations could certify it later.
+- **Missing certificates.** A height is served once the node holds its own finalization
+  certificate; a node that finalized a block only through a descendant's certificate can't serve
+  that height's header.
+- **Engine.** Only `abci-simplex`. `abci-multimmit` blocks carry no data root (see the README).
+- **Blobstream.** `DataRootInclusionProof` is not served.

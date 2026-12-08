@@ -47,6 +47,9 @@ TOTAL=$((N + F))
 abci_port() { echo $((26658 + 10 * $1)); }
 rpc_port() { echo $((26657 + 10 * $1)); }
 p2p_port() { echo $((3000 + $1)); }
+# celestia-app only: the app's gRPC server, and the node's BlockAPI that the app proxies to.
+app_grpc_port() { echo $((9090 + 10 * $1)); }
+block_api_port() { echo $((9098 + 10 * $1)); }
 
 # Create a node home (keys + app config). The genesis file is copied in later.
 make_home() {
@@ -59,6 +62,13 @@ make_home() {
   # State-sync snapshots at epoch boundaries (certified by transition certificates).
   sed -i "s/^snapshot-interval = .*/snapshot-interval = $EPOCH_LENGTH/" "$home/config/app.toml"
   sed -i "s/^snapshot-keep-recent = .*/snapshot-keep-recent = 2/" "$home/config/app.toml"
+  if [ "$APP" = celestia ] && [ "$ENGINE" = simplex ]; then
+    # celestia-node bridges connect to the app's gRPC port, which proxies celestia-core's
+    # BlockAPI to rpc.grpc_laddr: abci-simplex serves it there (--grpc).
+    sed -i '/^\[grpc\]/,/^\[/ s/^enable = false/enable = true/' "$home/config/app.toml"
+    sed -i "/^\[grpc\]/,/^\[/ s|^address = .*|address = \"127.0.0.1:$(app_grpc_port "$i")\"|" "$home/config/app.toml"
+    sed -i "s|^grpc_laddr = .*|grpc_laddr = \"tcp://127.0.0.1:$(block_api_port "$i")\"|" "$home/config/config.toml"
+  fi
 }
 
 init() {
@@ -152,6 +162,9 @@ start_node() {
     --address "tcp://127.0.0.1:$(abci_port "$i")" $APP_START_FLAGS >>"$home/simd.log" 2>&1 &
   echo $! >"$home/simd.pid"
   extra=("$@")
+  if [ "$APP" = celestia ] && [ "$ENGINE" = simplex ]; then
+    extra+=(--grpc "127.0.0.1:$(block_api_port "$i")")
+  fi
   if [ "$i" -ne 0 ]; then
     extra+=(--bootstrappers "$("$NODE" show-node-key --home "$DEVNET/val0")@127.0.0.1:$(p2p_port 0)")
   fi

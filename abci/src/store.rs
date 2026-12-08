@@ -24,6 +24,8 @@ const TX_EVENTS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::n
 const BLOCK_EVENTS: MultimapTableDefinition<&str, u64> =
     MultimapTableDefinition::new("block_events");
 const VALSETS: TableDefinition<u64, &[u8]> = TableDefinition::new("valsets");
+/// Block hash -> height.
+const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_hashes");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 /// Max length of an indexed `key=value` string.
@@ -156,6 +158,7 @@ impl Store {
             txn.open_multimap_table(TX_EVENTS)?;
             txn.open_multimap_table(BLOCK_EVENTS)?;
             txn.open_table(VALSETS)?;
+            txn.open_table(BLOCK_HASHES)?;
             txn.open_table(META)?;
         }
         txn.commit()?;
@@ -175,6 +178,10 @@ impl Store {
             // multimap indices which simply re-insert identical entries.
             let mut blocks = txn.open_table(BLOCKS)?;
             blocks.insert(height, record.encode_to_vec().as_slice())?;
+            if !record.hash.is_empty() {
+                txn.open_table(BLOCK_HASHES)?
+                    .insert(&record.hash[..], height)?;
+            }
             let mut txs = txn.open_table(TXS)?;
             let mut tx_events = txn.open_multimap_table(TX_EVENTS)?;
             for (i, tx) in record.txs.iter().enumerate() {
@@ -234,6 +241,15 @@ impl Store {
         let t = txn.open_table(BLOCKS).ok()?;
         let v = t.get(height as u64).ok()??;
         BlockRecord::decode(v.value()).ok()
+    }
+
+    pub fn block_by_hash(&self, hash: &[u8]) -> Option<BlockRecord> {
+        let height = {
+            let txn = self.db.begin_read().ok()?;
+            let t = txn.open_table(BLOCK_HASHES).ok()?;
+            t.get(hash).ok()??.value()
+        };
+        self.block(height as i64)
     }
 
     pub fn latest_height(&self) -> Option<i64> {

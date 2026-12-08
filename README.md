@@ -28,6 +28,7 @@ In ABCI, the **application is the server** (the SDK listens on `:26658`) and the
 | `vendor/` | `commonware-cryptography` and `commonware-consensus` 2026.11.0 with a small patch for stake-weighted quorums and separate signing keys ([vendor/README.md](vendor/README.md)). |
 | `scripts/build-simd.sh` | Builds the SDK reference chain `simd`. Defaults to v0.53.4; set `SDK_VERSION=v0.55.1` for the newer one. |
 | `scripts/build-celestia-app.sh` | Builds celestia-app (standalone, v11.0.0 by default) into `build/celestia-appd`. |
+| `scripts/celestia-node.sh`, `scripts/da-light.py` | Run a celestia-node bridge + light node against an `APP=celestia` devnet, and check blobs and sampling on the light node ([docs/celestia-node.md](docs/celestia-node.md)). |
 | `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each; `abci-multimmit` with `ENGINE=multimmit`; `celestia-appd` with `APP=celestia`). Also adds nodes after genesis. |
 | `scripts/e2e.py` | End-to-end test of simplex (see below), against `simd` or, with `APP=celestia`, celestia-app. |
 | `scripts/smoke-multimmit.py`, `scripts/join-multimmit.py` | Multimmit devnet tests: tx ordering and app-hash agreement; validators joining and leaving across epochs. |
@@ -105,6 +106,12 @@ handshake; nothing changes for other apps. A proposer that can't run `PreparePro
 is still executing the parent) proposes an empty block with the empty square's commitment,
 instead of transactions without a data root.
 
+**celestia-node** (bridge + light nodes, data availability sampling): `abci-simplex --grpc`
+serves celestia-core's gRPC `BlockAPI`, with Tendermint-shaped headers whose commits carry the
+Commonware finalization certificate's signatures, plus a per-height proof that light clients
+verify them with. See [docs/celestia-node.md](docs/celestia-node.md) for running a bridge and a
+light node against the devnet (`scripts/celestia-node.sh`, `scripts/da-light.py`).
+
 What the e2e test shows with celestia-app (`APP=celestia`), in addition to phases 1–7 below,
 which all pass unchanged (x/evidence slashes celestia's 2% for double signing):
 
@@ -116,9 +123,10 @@ which all pass unchanged (x/evidence slashes celestia's 2% for double signing):
 
 Limitations specific to celestia-app:
 
-- **No celestia-node / DA sampling yet.** Bridge nodes read blocks, commits and validator sets
-  from celestia-core's gRPC `BlockAPI`, which isn't served yet, and light nodes verify headers
-  with Tendermint commits, which Commonware certificates aren't (work in progress).
+- **celestia-node needs a fork.** Bridge and light nodes work, with light nodes verifying
+  Commonware finalization certificates and sampling squares, using the `commonware` branch of
+  celestia-node ([docs/celestia-node.md](docs/celestia-node.md)). Stock celestia-node rejects
+  the headers, which carry Commonware rather than Tendermint signatures.
 - **No app-version upgrades.** The standalone build embeds only the latest app version, and the
   driver doesn't follow app-version changes signalled through x/signal. Upgrading means
   replacing the binary on every node at the same height.

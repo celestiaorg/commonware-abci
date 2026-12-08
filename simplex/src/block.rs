@@ -57,6 +57,8 @@ pub const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum data root length.
 pub const MAX_DATA_ROOT: usize = 64;
+/// Version of [`Block::header_bytes`].
+pub const LIGHT_HEADER_VERSION: u8 = 1;
 /// Maximum app hash length.
 pub const MAX_APP_HASH: usize = 64;
 
@@ -208,7 +210,7 @@ impl Block {
             data: None,
             digest: Digest::from([0u8; 32]),
         };
-        block.digest = Sha256::hash(&[&block.encode()]);
+        block.digest = block.compute_digest();
         block
     }
 
@@ -216,7 +218,7 @@ impl Block {
     pub fn with_data(mut self, data: Option<DataCommitment>) -> Self {
         if data.is_some() {
             self.data = data;
-            self.digest = Sha256::hash(&[&self.encode()]);
+            self.digest = self.compute_digest();
         }
         self
     }
@@ -241,12 +243,23 @@ impl Block {
 
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
+        self.write_fields(buf, false);
+    }
+}
+
+impl Block {
+    /// The block's fields in encoding order; `header` replaces `txs` by [`Block::txs_digest`].
+    fn write_fields(&self, buf: &mut impl BufMut, header: bool) {
         self.parent.write(buf);
         self.height.write(buf);
         UInt(self.timestamp).write(buf);
         UInt(self.view).write(buf);
         self.proposer.write(buf);
-        self.txs.write(buf);
+        if header {
+            self.txs_digest().write(buf);
+        } else {
+            self.txs.write(buf);
+        }
         self.attested.write(buf);
         self.attestation.write(buf);
         self.evidence.write(buf);
@@ -260,6 +273,79 @@ impl Write for Block {
                 d.data_root.write(buf);
             }
         }
+    }
+
+    /// `sha256` of the encoded transactions.
+    pub fn txs_digest(&self) -> Digest {
+        Sha256::hash(&[&self.txs.encode()])
+    }
+
+    /// `sha256` of the parts of the block light clients don't need: attestation, evidence and
+    /// registry transactions.
+    pub fn body_digest(&self) -> Digest {
+        let mut b = Vec::new();
+        self.attested.write(&mut b);
+        self.attestation.write(&mut b);
+        self.evidence.write(&mut b);
+        self.registry.write(&mut b);
+        Sha256::hash(&[&b])
+    }
+
+    /// The light header: what finalization certificates sign (the block digest is
+    /// `sha256(header_bytes)`). A fixed, versioned layout that light clients (celestia-node's
+    /// Commonware verifier, written in Go) parse without the Commonware codec; integers are
+    /// big-endian, `len` prefixes are u32:
+    ///
+    /// ```text
+    /// version u8 (= 1) | parent [32] | height u64 | timestamp_ms u64 | view u64 | proposer [32]
+    /// | txs_digest [32] | body_digest [32]
+    /// | data: 0u8 | 1u8 square_size u64, len, data_root
+    /// | transition: 0u8 | 1u8 epoch u64, height u64, block [32], len, app_hash,
+    ///                       len, epoch_config (Commonware encoding), n u32, n x (key [32], sig [64])
+    /// ```
+    pub fn header_bytes(&self) -> Vec<u8> {
+        fn bytes(b: &mut Vec<u8>, v: &[u8]) {
+            b.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            b.extend_from_slice(v);
+        }
+        let mut b = Vec::with_capacity(256);
+        b.push(LIGHT_HEADER_VERSION);
+        b.extend_from_slice(self.parent.as_ref());
+        b.extend_from_slice(&self.height.get().to_be_bytes());
+        b.extend_from_slice(&self.timestamp.to_be_bytes());
+        b.extend_from_slice(&self.view.to_be_bytes());
+        b.extend_from_slice(&self.proposer);
+        b.extend_from_slice(self.txs_digest().as_ref());
+        b.extend_from_slice(self.body_digest().as_ref());
+        match &self.data {
+            None => b.push(0),
+            Some(d) => {
+                b.push(1);
+                b.extend_from_slice(&d.square_size.to_be_bytes());
+                bytes(&mut b, &d.data_root);
+            }
+        }
+        match &self.transition {
+            None => b.push(0),
+            Some(t) => {
+                b.push(1);
+                b.extend_from_slice(&t.epoch.to_be_bytes());
+                b.extend_from_slice(&t.height.to_be_bytes());
+                b.extend_from_slice(t.block.as_ref());
+                bytes(&mut b, &t.app_hash);
+                bytes(&mut b, &t.config.encode());
+                b.extend_from_slice(&(t.signatures.len() as u32).to_be_bytes());
+                for (k, sig) in &t.signatures {
+                    b.extend_from_slice(k);
+                    b.extend_from_slice(sig.as_ref());
+                }
+            }
+        }
+        b
+    }
+
+    fn compute_digest(&self) -> Digest {
+        Sha256::hash(&[&self.header_bytes()])
     }
 }
 
