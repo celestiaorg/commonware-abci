@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end test: Cosmos SDK (Go) state machine + Commonware simplex (Rust) consensus.
 
+The app is `simd` (default) or celestia-app with APP=celestia, which adds phase 2b: PayForBlobs
+of 2 KB to 1.5 MB submitted through validators and the full node, with the data square size and
+data root (from PrepareProposal, checked by ProcessProposal) identical on every node.
+
 Topology: 4 genesis validators with stake 300/300/100/100 (node0-3), 1 genesis full node (node4),
 20-block epochs, one node joining later by state sync (node5).
 
@@ -33,7 +37,14 @@ import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SIMD = os.environ.get("SIMD", os.path.join(ROOT, "build/simd"))
+# APP=celestia runs the same test against celestia-app (build/celestia-appd, see
+# scripts/build-celestia-app.sh) and adds a data-availability phase (blobs, data roots).
+APP = os.environ.get("APP", "simd")
+CELESTIA = APP == "celestia"
+SIMD = os.environ.get("SIMD", os.path.join(ROOT, "build/celestia-appd" if CELESTIA else "build/simd"))
+DENOM = "utia" if CELESTIA else "stake"
+# celestia-app enforces a network minimum gas price.
+FEES = ["--fees", "20000utia"] if CELESTIA else []
 NODE = os.path.join(ROOT, "target/release/abci-simplex")
 DEVNET = os.environ.get("DEVNET", os.path.join(ROOT, ".devnet"))
 DEVNET_SH = os.path.join(ROOT, "scripts/devnet.sh")
@@ -45,7 +56,7 @@ KR = ["--keyring-backend", "test"]
 HOME0 = os.path.join(DEVNET, "val0")
 failures = []
 ENV = dict(os.environ, N=str(N), F=str(F), EPOCH_LENGTH=str(EPOCH), SIMD=SIMD,
-           STAKES=",".join(map(str, STAKES)))
+           STAKES=",".join(map(str, STAKES)), APP=APP)
 
 
 def log(msg):
@@ -106,7 +117,7 @@ def node(i):
 
 def balance(addr, i):
     out = json.loads(sh(SIMD, "q", "bank", "balances", addr, *node(i), "-o", "json"))
-    return sum(int(c["amount"]) for c in out["balances"] if c["denom"] == "stake")
+    return sum(int(c["amount"]) for c in out["balances"] if c["denom"] == DENOM)
 
 
 def find(obj, key):
@@ -122,7 +133,7 @@ def find(obj, key):
 
 def tx(args, i, frm, home_dir, gas="300000"):
     out = json.loads(sh(SIMD, "tx", *args, "--from", frm, "--chain-id", CHAIN_ID, *KR,
-                        "--home", home_dir, *node(i), "--gas", gas, "--yes", "-o", "json"))
+                        "--home", home_dir, *node(i), "--gas", gas, *FEES, "--yes", "-o", "json"))
     return out["txhash"], out["code"], out.get("raw_log", "")
 
 
@@ -130,8 +141,8 @@ def send_offline(frm, to, amount, i, seq, acc, tmp):
     unsigned = os.path.join(tmp, "unsigned.json")
     signed = os.path.join(tmp, f"signed-{seq}.json")
     with open(unsigned, "w") as f:
-        f.write(sh(SIMD, "tx", "bank", "send", frm, to, f"{amount}stake", "--chain-id", CHAIN_ID,
-                   *KR, "--home", HOME0, "--generate-only"))
+        f.write(sh(SIMD, "tx", "bank", "send", frm, to, f"{amount}{DENOM}", "--chain-id", CHAIN_ID,
+                   *KR, "--home", HOME0, *FEES, "--generate-only"))
     with open(signed, "w") as f:
         f.write(sh(SIMD, "tx", "sign", unsigned, "--from", frm, "--offline", "--account-number",
                    str(acc), "--sequence", str(seq), "--chain-id", CHAIN_ID, *KR, "--home", HOME0))
@@ -306,6 +317,51 @@ def phase_txs(alice, bob):
     check(total == N and len(signed) >= 2, f"decided_last_commit at {common}: {len(signed)}/{total} real signers")
 
 
+def phase_blobs():
+    """celestia-app only: PayForBlobs of increasing size, submitted through different nodes."""
+    log("== 2b. celestia data availability: blobs, data squares, data roots")
+    tmp = os.path.join(DEVNET, "blobs")
+    os.makedirs(tmp, exist_ok=True)
+    cases = [  # (submitted via node, [(namespace, blob size)])
+        (0, [("0x636f6d6d6f6e77617265", 2_000)]),
+        (2, [("0x73696d706c6578000001", 100_000), ("0x73696d706c6578000002", 100_000)]),
+        (4, [("0x626c6f622d6c61726765", 1_500_000)]),
+    ]
+    for k, (via, blobs) in enumerate(cases):
+        path = os.path.join(tmp, f"blobs-{k}.json")
+        with open(path, "w") as f:
+            json.dump({"Blobs": [{"namespaceID": ns, "blob": "0x" + os.urandom(size).hex()}
+                                 for ns, size in blobs]}, f)
+        size = sum(s for _, s in blobs)
+        # ~8 gas per blob byte (rounded up to shares) plus a fixed cost; nodes' local minimum gas
+        # price is 0.004 utia/gas.
+        gas = 200_000 + 12 * size
+        out = json.loads(sh(SIMD, "tx", "blob", "pay-for-blob", "--input-file", path, "--from", "alice",
+                            "--chain-id", CHAIN_ID, *KR, "--home", HOME0, *node(via), "--gas", str(gas),
+                            "--fees", f"{gas * 4 // 1000 + 1}utia", "--yes", "-o", "json"))
+        h = out["txhash"]
+        if out["code"] != 0:
+            log(f"CheckTx rejected the PayForBlobs: {out.get('raw_log')}")
+        ok = out["code"] == 0 and tx_ok(4, h, 60)
+        r = rpc(4, "tx", hash="0x" + h)["result"] if ok else {}
+        events = [e["type"] for e in r.get("tx_result", {}).get("events", [])]
+        hgt = int(r.get("height", 0))
+        blocks = [rpc(i, "block", height=hgt)["result"]["block"] for i in range(N + F)] if ok else []
+        roots = {(b["header"]["data_hash"], b["data"]["square_size"]) for b in blocks}
+        root, square = next(iter(roots)) if len(roots) == 1 else ("", "0")
+        check(ok and "celestia.blob.v1.EventPayForBlobs" in events and len(roots) == 1
+              and len(root) == 64 and int(square) > 1,
+              f"PayForBlobs of {len(blobs)} blob(s), {size} bytes, sent via node{via}: committed at "
+              f"height {hgt}, square size {square}, same data root {root[:16]}... on all {N + F} nodes")
+    common = min(height(i) for i in range(N + F))
+    diff = [h for h in range(1, common + 1)
+            if len({rpc(i, "block", height=h)["result"]["block"]["header"]["data_hash"]
+                    for i in range(N + F)}) != 1]
+    check(not diff, f"identical data roots on all nodes for heights 1..{common}")
+    rejected = sum(grep_log(i, "Rejected proposal", "simd.log") for i in range(N + F))
+    check(rejected == 0, f"celestia-app accepted every proposal in ProcessProposal ({rejected} rejected)")
+
+
 def phase_weights():
     log("== 3. stake-weighted consensus")
     wait_until(lambda: min(height(i) for i in range(N)) >= 41, 120, "40 blocks")
@@ -356,7 +412,7 @@ def phase_join():
     pubkey = sh(SIMD, "comet", "show-validator", "--home", home(4)).strip()
     vfile = os.path.join(DEVNET, "node4-validator.json")
     with open(vfile, "w") as f:
-        json.dump({"pubkey": json.loads(pubkey), "amount": "100000000stake", "moniker": "node4",
+        json.dump({"pubkey": json.loads(pubkey), "amount": f"100000000{DENOM}", "moniker": "node4",
                    "commission-rate": "0.1", "commission-max-rate": "0.2",
                    "commission-max-change-rate": "0.01", "min-self-delegation": "1"}, f)
     h, code, raw = tx(["staking", "create-validator", vfile], 0, "val4", home(4))
@@ -394,9 +450,11 @@ def phase_double_sign():
         30, "tombstone")
     v = json.loads(sh(SIMD, "q", "staking", "validator", valoper3, *node(0), "-o", "json"))
     tokens1 = int(find(v, "tokens"))
-    # SlashFractionDoubleSign is 5% (downtime would only be 1%).
-    check(ok and tokens1 <= tokens0 * 95 // 100,
-          f"node3 jailed and slashed 5% for double signing ({tokens0} -> {tokens1} tokens)")
+    # Exactly the app's SlashFractionDoubleSign (simd 5%, celestia-app 2%; downtime differs).
+    with open(os.path.join(HOME0, "config/genesis.json")) as f:
+        frac = float(json.load(f)["app_state"]["slashing"]["params"]["slash_fraction_double_sign"])
+    check(ok and abs(tokens1 - round(tokens0 * (1 - frac))) <= 1,
+          f"node3 jailed and slashed {frac:.0%} for double signing ({tokens0} -> {tokens1} tokens)")
     infos = json.loads(sh(SIMD, "q", "slashing", "signing-infos", *node(0), "-o", "json"))
     tomb = [i for i in infos.get("info", []) if i.get("tombstoned")]
     check(len(tomb) == 1, f"node3 tombstoned ({len(tomb)} tombstoned validator)")
@@ -465,6 +523,8 @@ def main():
 
     phase_keys()
     phase_txs(alice, bob)
+    if CELESTIA:
+        phase_blobs()
     phase_weights()
     phase_join()
     phase_double_sign()
@@ -491,6 +551,8 @@ def main():
                           "(late votes included in decided_last_commit)")
     errors = sum(grep_log(i, " ERROR ") for i in (0, 1, 2, 4, 5))
     check(errors == 0, f"no ERROR lines in honest nodes' logs ({errors})")
+    rejected = sum(grep_log(i, "app rejected finalized block") for i in (0, 1, 2, 4, 5))
+    check(rejected == 0, f"the app accepted every finalized block in ProcessProposal ({rejected} rejected)")
     print()
     for i in live + [5]:
         s = rpc(i, "status")["result"]["sync_info"]

@@ -541,7 +541,7 @@ fn block_json(ctx: &Ctx, b: &BlockRecord) -> Value {
                 "time": rfc3339(b.time_ms),
                 "last_block_id": block_id(&b.parent_hash),
                 "last_commit_hash": "",
-                "data_hash": "",
+                "data_hash": hexu(&b.data_root),
                 "validators_hash": "",
                 "next_validators_hash": "",
                 "consensus_hash": "",
@@ -550,7 +550,11 @@ fn block_json(ctx: &Ctx, b: &BlockRecord) -> Value {
                 "evidence_hash": "",
                 "proposer_address": hexu(&address(&b.proposer)),
             },
-            "data": {"txs": b.txs.iter().map(|t| B64.encode(t)).collect::<Vec<_>>()},
+            "data": {
+                "txs": b.txs.iter().map(|t| B64.encode(t)).collect::<Vec<_>>(),
+                "square_size": b.square_size.to_string(),
+                "hash": hexu(&b.data_root),
+            },
             "evidence": {"evidence": []},
             // Votes recorded by consensus for this block (`decided_last_commit`). With
             // abci-simplex they refer to the attested ancestor, not necessarily height - 1.

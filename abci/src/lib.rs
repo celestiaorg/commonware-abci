@@ -22,6 +22,7 @@
 pub mod client;
 pub mod driver;
 pub mod genesis;
+pub mod proto_wire;
 pub mod query;
 pub mod rpc;
 pub mod store;
@@ -30,7 +31,7 @@ pub mod store;
 pub use tendermint_proto::v0_38 as proto;
 
 pub use driver::{
-    BlockRecord, ChainState, CommitVote, Config, Driver, FinalizedBlock, Misbehavior,
-    ProposalContext, TxHash, Validator, tx_hash,
+    BlockRecord, ChainState, CommitVote, Config, DataCommitment, Driver, FinalizedBlock,
+    Misbehavior, Proposal, ProposalContext, TxHash, Validator, tx_hash,
 };
 pub use genesis::{Genesis, NodeKey, ValidatorKey};

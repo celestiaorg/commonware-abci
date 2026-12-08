@@ -1,5 +1,5 @@
 target/
 build/
-.devnet/
+.devnet*/
 .e2e*.log
 __pycache__/

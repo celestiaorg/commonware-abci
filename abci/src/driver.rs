@@ -44,8 +44,30 @@ use tracing::{debug, info, warn};
 /// SHA-256 transaction hash (CometBFT's tx hash).
 pub type TxHash = [u8; 32];
 
+/// CometBFT's tx hash. As in celestia-core, a celestia `BlobTx` hashes as its inner SDK
+/// transaction (the blobs are committed to by the block's data root instead).
 pub fn tx_hash(tx: &[u8]) -> TxHash {
-    Sha256::digest(tx).into()
+    match crate::proto_wire::unwrap_blob_tx(tx) {
+        Some(inner) => Sha256::digest(&inner).into(),
+        None => Sha256::digest(tx).into(),
+    }
+}
+
+/// Commitment to a block's data that the application computes in `PrepareProposal` and checks in
+/// `ProcessProposal`: celestia-app's data square (celestia-core extension fields
+/// `square_size` and `data_root_hash`). Consensus engines carry it in their blocks unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataCommitment {
+    pub square_size: u64,
+    pub data_root: Bytes,
+}
+
+/// A block body built by [`Driver::build_proposal`].
+#[derive(Clone, Debug, Default)]
+pub struct Proposal {
+    pub txs: Vec<Bytes>,
+    /// Set by data-square applications (celestia-app); `None` for ordinary SDK apps.
+    pub data: Option<DataCommitment>,
 }
 
 /// Driver configuration.
@@ -152,6 +174,8 @@ pub struct FinalizedBlock {
     pub last_commit: Vec<CommitVote>,
     /// Misbehavior evidence committed by this block (duplicate votes).
     pub misbehavior: Vec<Misbehavior>,
+    /// The proposal's data commitment (see [`Proposal::data`]).
+    pub data: Option<DataCommitment>,
 }
 
 #[derive(Default)]
@@ -170,6 +194,12 @@ struct Inner {
     awaiting_restore: std::sync::atomic::AtomicBool,
     validators: RwLock<Vec<Validator>>,
     max_block_bytes: RwLock<usize>,
+    /// The app is celestia-app: blocks carry a data square commitment, and `BlobTx` wrappers are
+    /// stripped before `FinalizeBlock` (as celestia-core does).
+    data_square: bool,
+    /// Data commitment of an empty block, learned from the app (proposals made while the app is
+    /// not yet at the parent are empty and use it).
+    empty_data: std::sync::Mutex<Option<DataCommitment>>,
     state: watch::Sender<ChainState>,
     mempool: Mutex<Mempool>,
     store: Store,
@@ -210,11 +240,14 @@ impl Driver {
                 abci_version: "2.0.0".into(),
             })
             .await?;
+        let data_square = info.data == "celestia-app";
         info!(
             app = info.data,
             version = info.version,
+            app_version = info.app_version,
             last_height = info.last_block_height,
             app_hash = hex::encode_upper(&info.last_block_app_hash),
+            data_square,
             "ABCI handshake"
         );
 
@@ -307,6 +340,8 @@ impl Driver {
                 awaiting_restore: std::sync::atomic::AtomicBool::new(awaiting_restore),
                 validators: RwLock::new(validators),
                 max_block_bytes: RwLock::new(max_block_bytes),
+                data_square,
+                empty_data: std::sync::Mutex::new(None),
                 state: state_tx,
                 mempool: Mutex::new(Mempool::default()),
                 store,
@@ -484,7 +519,7 @@ impl Driver {
         ctx: &ProposalContext,
         exclude: &HashSet<TxHash>,
         wait: Duration,
-    ) -> Vec<Bytes> {
+    ) -> Proposal {
         let max_bytes = self.max_block_bytes();
         let max_txs = self.max_block_txs();
         let txs = self.reap(max_bytes, max_txs, exclude).await;
@@ -493,7 +528,16 @@ impl Driver {
                 height = ctx.height,
                 "app not at parent, skipping PrepareProposal"
             );
-            return txs;
+            if self.inner.data_square {
+                // Without PrepareProposal there is no data root for these txs: propose an empty
+                // block (the txs stay in the mempool).
+                let data = self.inner.empty_data.lock().unwrap().clone();
+                return Proposal {
+                    txs: Vec::new(),
+                    data,
+                };
+            }
+            return Proposal { txs, data: None };
         };
         let req = pb::RequestPrepareProposal {
             max_tx_bytes: max_bytes as i64,
@@ -506,7 +550,14 @@ impl Driver {
             proposer_address: Bytes::copy_from_slice(&address(&ctx.proposer)),
         };
         match self.inner.consensus.prepare_proposal(req).await {
-            Ok(res) => {
+            Ok((res, data)) => {
+                if data.is_some() {
+                    // The data commitment covers exactly the returned txs: never trim them.
+                    if res.txs.is_empty() {
+                        *self.inner.empty_data.lock().unwrap() = data.clone();
+                    }
+                    return Proposal { txs: res.txs, data };
+                }
                 // Enforce our own limits regardless of what the app returned.
                 let mut out = Vec::new();
                 let mut size = 0;
@@ -520,11 +571,14 @@ impl Driver {
                     size += tx.len();
                     out.push(tx);
                 }
-                out
+                Proposal {
+                    txs: out,
+                    data: None,
+                }
             }
             Err(err) => {
                 warn!(?err, "PrepareProposal failed, proposing reaped txs");
-                txs
+                Proposal { txs, data: None }
             }
         }
     }
@@ -537,13 +591,14 @@ impl Driver {
         &self,
         ctx: &ProposalContext,
         txs: &[Bytes],
+        data: Option<&DataCommitment>,
         last_commit: &[CommitVote],
         wait: Duration,
     ) -> anyhow::Result<Option<bool>> {
         let Some(_guard) = self.lock_at_parent(ctx, wait).await else {
             return Ok(None);
         };
-        self.process_proposal_locked(ctx, txs, last_commit, &[])
+        self.process_proposal_locked(ctx, txs, data, last_commit, &[])
             .await
             .map(Some)
     }
@@ -552,6 +607,7 @@ impl Driver {
         &self,
         ctx: &ProposalContext,
         txs: &[Bytes],
+        data: Option<&DataCommitment>,
         last_commit: &[CommitVote],
         misbehavior: &[Misbehavior],
     ) -> anyhow::Result<bool> {
@@ -567,7 +623,7 @@ impl Driver {
             next_validators_hash: self.validators_hash(),
             proposer_address: Bytes::copy_from_slice(&address(&ctx.proposer)),
         };
-        let res = self.inner.consensus.process_proposal(req).await?;
+        let res = self.inner.consensus.process_proposal(req, data).await?;
         // ProposalStatus: 0 = UNKNOWN, 1 = ACCEPT, 2 = REJECT
         Ok(res.status == 1)
     }
@@ -609,10 +665,24 @@ impl Driver {
             hash: Some(block.hash),
         };
         let accepted = self
-            .process_proposal_locked(&ctx, &block.txs, &block.last_commit, &block.misbehavior)
+            .process_proposal_locked(
+                &ctx,
+                &block.txs,
+                block.data.as_ref(),
+                &block.last_commit,
+                &block.misbehavior,
+            )
             .await
             .with_context(|| format!("ProcessProposal at height {}", block.height))?;
-        let txs = if accepted {
+        let txs = if accepted && self.inner.data_square {
+            // celestia-core executes the SDK transactions only: blobs are committed to by the
+            // data root, not executed.
+            block
+                .txs
+                .iter()
+                .map(|t| crate::proto_wire::unwrap_blob_tx(t).unwrap_or_else(|| t.clone()))
+                .collect()
+        } else if accepted {
             block.txs.clone()
         } else {
             warn!(
@@ -695,6 +765,12 @@ impl Driver {
             app_hash: app_hash.clone(),
             rejected: !accepted,
             last_commit: Some(last_commit),
+            square_size: block.data.as_ref().map_or(0, |d| d.square_size),
+            data_root: block
+                .data
+                .as_ref()
+                .map(|d| d.data_root.clone())
+                .unwrap_or_default(),
         };
         // Index (and validator set) are written *before* Commit: if we crash in between, the app
         // re-executes this height on restart and the record is rewritten identically.
@@ -840,6 +916,8 @@ impl Driver {
             app_hash: info.last_block_app_hash.clone(),
             rejected: false,
             last_commit: None,
+            square_size: 0,
+            data_root: Bytes::new(),
         };
         self.inner
             .store

@@ -490,7 +490,7 @@ where
             parent_hash: digest_bytes(&parent.digest()),
             hash: None,
         };
-        let txs = self
+        let proposal = self
             .driver()
             .build_proposal(&ctx, &exclude, self.parent_wait)
             .await;
@@ -546,14 +546,15 @@ where
             height,
             timestamp,
             proposer,
-            txs,
+            proposal.txs,
             attested,
             attestation,
             view,
             evidence,
             registry,
             transition,
-        );
+        )
+        .with_data(proposal.data);
         let digest = block.digest();
         info!(
             height = abci_height,
@@ -900,6 +901,7 @@ impl Executor {
             txs: b.txs.clone(),
             last_commit,
             misbehavior,
+            data: b.data.clone(),
         };
         self.driver().finalize(finalized).await?;
         for inc in &b.evidence {

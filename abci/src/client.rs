@@ -9,8 +9,9 @@
 use crate::proto::abci::{
     self as pb, Request, Response, request::Value as Req, response::Value as Res,
 };
+use crate::{driver::DataCommitment, proto_wire};
 use anyhow::{Context as _, anyhow, bail};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use std::time::Duration;
 use tokio::{
@@ -102,13 +103,33 @@ impl Client {
 
     /// Send a request and wait for its response.
     pub async fn call(&self, req: Req) -> anyhow::Result<Res> {
+        self.call_ext(req, &[]).await.map(|(res, _)| res)
+    }
+
+    /// Send a request with `extension` (raw protobuf fields) appended to the inner request
+    /// message, and return the response together with the raw bytes of the inner response
+    /// message. Used for fields of CometBFT forks (e.g. celestia-core) that `tendermint-proto`
+    /// does not model.
+    pub async fn call_ext(&self, req: Req, extension: &[u8]) -> anyhow::Result<(Res, Bytes)> {
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let kind = request_name(&req);
 
         // Write request + flush
         let mut out = Vec::new();
-        Request { value: Some(req) }.encode_length_delimited(&mut out)?;
+        if extension.is_empty() {
+            Request { value: Some(req) }.encode_length_delimited(&mut out)?;
+        } else {
+            let mut wrapped = Request { value: Some(req) }.encode_to_vec();
+            let (field, inner) = proto_wire::split_single_field(&wrapped)
+                .ok_or_else(|| anyhow!("cannot extend {kind} request"))?;
+            let mut msg = inner.to_vec();
+            msg.extend_from_slice(extension);
+            wrapped.clear();
+            proto_wire::put_bytes_field(&mut wrapped, field, &msg);
+            prost::encoding::encode_varint(wrapped.len() as u64, &mut out);
+            out.extend_from_slice(&wrapped);
+        }
         Request {
             value: Some(Req::Flush(pb::RequestFlush {})),
         }
@@ -117,20 +138,23 @@ impl Client {
         conn.writer.flush().await?;
 
         // Read response, then the flush response
-        let res = read_response(&mut conn.reader, &mut conn.buf).await?;
+        let (res, raw) = read_response(&mut conn.reader, &mut conn.buf).await?;
+        let raw = proto_wire::split_single_field(&raw)
+            .map(|(_, inner)| raw.slice_ref(inner))
+            .unwrap_or_default();
         let res = match res.value {
             Some(Res::Exception(e)) => bail!("ABCI {} exception on {kind}: {}", self.name, e.error),
             Some(v) => v,
             None => bail!("ABCI {}: empty response to {kind}", self.name),
         };
-        let flush = read_response(&mut conn.reader, &mut conn.buf).await?;
+        let (flush, _) = read_response(&mut conn.reader, &mut conn.buf).await?;
         if !matches!(flush.value, Some(Res::Flush(_))) {
             warn!(
                 conn = self.name,
                 "expected flush response, got {:?}", flush.value
             );
         }
-        Ok(res)
+        Ok((res, raw))
     }
 
     pub async fn echo(&self, message: &str) -> anyhow::Result<String> {
@@ -176,23 +200,41 @@ impl Client {
         }
     }
 
+    /// `PrepareProposal`, also returning the data commitment of celestia-core's extension
+    /// (`ResponsePrepareProposal.square_size = 2`, `.data_root_hash = 3`) if the app set one.
     pub async fn prepare_proposal(
         &self,
         req: pb::RequestPrepareProposal,
-    ) -> anyhow::Result<pb::ResponsePrepareProposal> {
-        match self.call(Req::PrepareProposal(req)).await? {
-            Res::PrepareProposal(r) => Ok(r),
-            other => Err(unexpected("prepare_proposal", other)),
+    ) -> anyhow::Result<(pb::ResponsePrepareProposal, Option<DataCommitment>)> {
+        match self.call_ext(Req::PrepareProposal(req), &[]).await? {
+            (Res::PrepareProposal(r), raw) => {
+                let square_size = proto_wire::varint_field(&raw, 2).unwrap_or(0);
+                let data_root = proto_wire::bytes_field(&raw, 3).unwrap_or_default();
+                let data = (!data_root.is_empty()).then(|| DataCommitment {
+                    square_size,
+                    data_root: Bytes::copy_from_slice(data_root),
+                });
+                Ok((r, data))
+            }
+            (other, _) => Err(unexpected("prepare_proposal", other)),
         }
     }
 
+    /// `ProcessProposal`, passing `data` as celestia-core's extension fields
+    /// (`RequestProcessProposal.square_size = 9`, `.data_root_hash = 10`).
     pub async fn process_proposal(
         &self,
         req: pb::RequestProcessProposal,
+        data: Option<&DataCommitment>,
     ) -> anyhow::Result<pb::ResponseProcessProposal> {
-        match self.call(Req::ProcessProposal(req)).await? {
-            Res::ProcessProposal(r) => Ok(r),
-            other => Err(unexpected("process_proposal", other)),
+        let mut ext = Vec::new();
+        if let Some(d) = data {
+            proto_wire::put_varint_field(&mut ext, 9, d.square_size);
+            proto_wire::put_bytes_field(&mut ext, 10, &d.data_root);
+        }
+        match self.call_ext(Req::ProcessProposal(req), &ext).await? {
+            (Res::ProcessProposal(r), _) => Ok(r),
+            (other, _) => Err(unexpected("process_proposal", other)),
         }
     }
 
@@ -254,7 +296,10 @@ impl Client {
     }
 }
 
-async fn read_response(reader: &mut Reader, buf: &mut BytesMut) -> anyhow::Result<Response> {
+async fn read_response(
+    reader: &mut Reader,
+    buf: &mut BytesMut,
+) -> anyhow::Result<(Response, Bytes)> {
     // Read uvarint length
     let mut len: u64 = 0;
     let mut shift = 0;
@@ -279,8 +324,9 @@ async fn read_response(reader: &mut Reader, buf: &mut BytesMut) -> anyhow::Resul
     buf.clear();
     buf.resize(len, 0);
     reader.read_exact(&mut buf[..]).await?;
-    let res = Response::decode(&mut buf.split().freeze())?;
-    Ok(res)
+    let raw = buf.split().freeze();
+    let res = Response::decode(raw.clone())?;
+    Ok((res, raw))
 }
 
 fn unexpected(what: &str, got: Res) -> anyhow::Error {

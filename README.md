@@ -1,6 +1,6 @@
 # commonware-abci
 
-Run a Cosmos SDK chain (or any ABCI application) on [Commonware](https://github.com/commonwarexyz/monorepo) consensus instead of CometBFT.
+Run a Cosmos SDK chain (or any ABCI application) on [Commonware](https://github.com/commonwarexyz/monorepo) consensus instead of CometBFT. Tested with the SDK's reference chain `simd` (v0.53.4, v0.55.1) and with **[celestia-app](#running-celestia-app)** (v11.0.0).
 
 ```
  abci-simplex (Rust)                                                simd (Go)
@@ -27,8 +27,9 @@ In ABCI, the **application is the server** (the SDK listens on `:26658`) and the
 | `multimmit/` (`abci-multimmit` binary) | Experimental Multimmit engine on the same `Driver`. It is a separate cargo workspace pinned to an unreleased Commonware commit, and has its own vendored `commonware-cryptography` (signing-keys patch). See [multimmit/README.md](multimmit/README.md). |
 | `vendor/` | `commonware-cryptography` and `commonware-consensus` 2026.11.0 with a small patch for stake-weighted quorums and separate signing keys ([vendor/README.md](vendor/README.md)). |
 | `scripts/build-simd.sh` | Builds the SDK reference chain `simd`. Defaults to v0.53.4; set `SDK_VERSION=v0.55.1` for the newer one. |
-| `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each, or `abci-multimmit` with `ENGINE=multimmit`). Also adds nodes after genesis. |
-| `scripts/e2e.py` | End-to-end test of simplex (see below). |
+| `scripts/build-celestia-app.sh` | Builds celestia-app (standalone, v11.0.0 by default) into `build/celestia-appd`. |
+| `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each; `abci-multimmit` with `ENGINE=multimmit`; `celestia-appd` with `APP=celestia`). Also adds nodes after genesis. |
+| `scripts/e2e.py` | End-to-end test of simplex (see below), against `simd` or, with `APP=celestia`, celestia-app. |
 | `scripts/smoke-multimmit.py`, `scripts/join-multimmit.py` | Multimmit devnet tests: tx ordering and app-hash agreement; validators joining and leaving across epochs. |
 
 ## Quick start
@@ -56,7 +57,79 @@ curl -s localhost:26657/multimmit_epoch          # validators = producer chains
 scripts/devnet.sh stop
 ```
 
-Node commands:
+## Running celestia-app
+
+[celestia-app](https://github.com/celestiaorg/celestia-app) runs unmodified as the ABCI
+application of `abci-simplex`, in place of celestia-core:
+
+```sh
+scripts/build-celestia-app.sh                    # -> build/celestia-appd (v11.0.0, standalone)
+cargo build --release
+APP=celestia python3 scripts/e2e.py              # the full e2e test plus a blob phase (~4 min)
+
+APP=celestia scripts/devnet.sh start             # 4 validators + 1 full node, denom utia
+C=build/celestia-appd; KR="--keyring-backend test"; H=.devnet/val0
+$C tx bank send alice $($C keys show bob -a $KR --home $H) 1000utia --fees 2000utia \
+  --chain-id simplex-devnet-1 $KR --home $H --node tcp://127.0.0.1:26657 --yes
+echo '{"Blobs":[{"namespaceID":"0x636f6d6d6f6e77617265","blob":"0x68656c6c6f"}]}' > /tmp/blobs.json
+$C tx blob pay-for-blob --input-file /tmp/blobs.json --from alice --fees 2000utia \
+  --chain-id simplex-devnet-1 $KR --home $H --node tcp://127.0.0.1:26657 --yes
+curl -s localhost:26657/block | jq '.result.block.header.data_hash, .result.block.data.square_size'
+APP=celestia scripts/devnet.sh stop
+```
+
+`APP=celestia` makes `devnet.sh` use `build/celestia-appd`, the `utia` denom, gentx fees (the
+app enforces a minimum gas price), and `celestia-appd start --with-comet=false --transport socket
+--force-no-bbr`. Nodes' local minimum gas price is 0.004 utia/gas (`app.toml`), so give txs fees
+accordingly.
+
+celestia-core extends ABCI, and the driver implements those extensions:
+
+- **Data square.** `PrepareProposal` returns the block's data square size and data root as
+  extra protobuf fields (`square_size = 2`, `data_root_hash = 3`). The proposer stores them in the
+  simplex block, and every node passes them back to `ProcessProposal` (`square_size = 9`,
+  `data_root_hash = 10`), where celestia-app rebuilds the square and rejects any mismatch. The
+  RPC serves the data root as the block header's `data_hash` and `data.square_size`.
+- **Blob transactions.** As in celestia-core, `BlobTx` wrappers go to `CheckTx`,
+  `PrepareProposal` and `ProcessProposal` whole, but `FinalizeBlock` receives only the inner SDK
+  transaction (the blobs are committed by the data root, not executed). A `BlobTx` hashes as its
+  inner transaction (`tx` lookups by hash match celestia-core).
+- **Sizes.** Transactions may be up to 8 MiB (celestia's `MaxTxSize`) and blocks up to the
+  app's `block.max_bytes` (32 MiB by default). The e2e test submits a 1.5 MB blob through the full
+  node.
+
+The driver turns these on when the app reports itself as `celestia-app` in the ABCI `Info`
+handshake; nothing changes for other apps. A proposer that can't run `PrepareProposal` (the app
+is still executing the parent) proposes an empty block with the empty square's commitment,
+instead of transactions without a data root.
+
+What the e2e test shows with celestia-app (`APP=celestia`), in addition to phases 1–7 below,
+which all pass unchanged (x/evidence slashes celestia's 2% for double signing):
+
+- PayForBlobs of 2 KB, 2 × 100 KB and 1.5 MB, submitted through node0, node2 and the full node,
+  commit with code 0 and `EventPayForBlobs`, in squares of size 4, 32 and 64.
+- Every node has the same data root at every height, and celestia-app accepts every proposal in
+  `ProcessProposal`.
+- A new node state-syncs from a celestia-app snapshot and matches the validators' app hashes.
+
+Limitations specific to celestia-app:
+
+- **No celestia-node / DA sampling.** Light and bridge nodes read blocks, extended data squares
+  and share proofs from celestia-core's gRPC and RPC (`prove_shares`,
+  `data_root_inclusion_proof`, …), which this RPC doesn't serve. The block RPC returns the
+  executed (inner) transactions, not the blobs.
+- **No app-version upgrades.** The standalone build embeds only the latest app version, and the
+  driver doesn't follow app-version changes signalled through x/signal. Upgrading means
+  replacing the binary on every node at the same height.
+- **Mempool.** FIFO with re-check after each block; it ignores the priority and sequence that
+  celestia-app's `CheckTx` returns and the `QuerySequence` ABCI method.
+- **Timeouts.** The timeouts celestia-app returns from `Info`/`InitChain` (`timeout_commit`, …)
+  are ignored; block time comes from the genesis `simplex.block_time_ms`.
+- **`abci-multimmit`** doesn't support celestia-app yet: its ABCI blocks are sealed from many
+  producers' blocks without a `PrepareProposal`, so they carry no data root, and celestia-app
+  rejects them (they execute empty).
+
+## Node commands
 
 ```sh
 abci-simplex start --home H --abci tcp://… --p2p … --rpc … [--bootstrappers <nodekey>@ip:port] \
@@ -188,21 +261,23 @@ Setup: 4 genesis validators with power 300/300/100/100, 1 genesis full node, 20-
    - With node2 and node3 stopped (2 of 4 validators, 25% of stake), the chain keeps finalizing.
    - With only node0 stopped (3 of 4 validators up, 62.5% of stake), the chain halts, and it resumes when node0 returns.
 4. **Registry and join:** node4 binds its node key on chain, runs `create-validator`, and joins the set in the very next epoch under its node key, then signs.
-5. **Double signing:** node3 runs in equivocation test mode (`ABCI_SIMPLEX_TEST_EQUIVOCATE=1`). The evidence is committed with the exact height of the double-signed view, which matches the height x/evidence records. x/evidence slashes 5% and tombstones node3, node3 leaves the consensus set in the next epoch, and the chain continues.
+5. **Double signing:** node3 runs in equivocation test mode (`ABCI_SIMPLEX_TEST_EQUIVOCATE=1`). The evidence is committed with the exact height of the double-signed view, which matches the height x/evidence records. x/evidence slashes exactly the app's `slash_fraction_double_sign` (5% for simd, 2% for celestia-app) and tombstones node3, node3 leaves the consensus set in the next epoch, and the chain continues.
 6. **On-chain observer and state sync:** a validator admits node5 with `registry add-observer`. Node5 runs `--state-sync` with no trusted hash. It verifies validator sets from genesis through the transition certificates, restores the latest boundary snapshot (height 100) certified by one, and follows the chain with identical app hashes.
 7. **Final checks:**
    - identical app hashes on every honest node;
    - only the double-signer is jailed;
    - light validators are recorded in recent commits;
    - every epoch start carries a transition certificate;
-   - no ERROR lines in the logs.
+   - no ERROR lines in the logs, and the app accepted every finalized block in `ProcessProposal`.
+
+With `APP=celestia`, phase 2b adds blobs and data roots (see [Running celestia-app](#running-celestia-app)).
 
 ## Adding another consensus engine
 
 Call `commonware_abci::Driver`:
 
-- `build_proposal(ctx, exclude, wait)`: get the txs for a block when this node leads.
-- `finalize(FinalizedBlock { …, last_commit })`: execute finalized blocks in order. This runs the authoritative `ProcessProposal`, then `FinalizeBlock` + `Commit`. It is idempotent, so replays are safe.
+- `build_proposal(ctx, exclude, wait)`: get the txs for a block when this node leads, plus the app's data commitment (`Proposal::data`, set by celestia-app). Carry `data` in your block unchanged.
+- `finalize(FinalizedBlock { …, last_commit, data })`: execute finalized blocks in order. This runs the authoritative `ProcessProposal`, then `FinalizeBlock` + `Commit`. It is idempotent, so replays are safe.
 - `validators_at(height)`, `app_hash_at(height)`, `block_hash_at(height)`: derive participant sets and build or verify state commitments.
 - `rpc::serve(driver, cfg)`, and relay `driver.subscribe_gossip()` ⇄ `driver.receive_tx()` over your p2p layer.
 
@@ -216,7 +291,7 @@ Call `commonware_abci::Driver`:
 
 ## Remaining limitations
 
-These apply to `abci-simplex`. For `abci-multimmit`'s limitations (no double-sign slashing, equal votes instead of stake weights, no downtime slashing, no cross-epoch catch-up or state sync), see [multimmit/README.md](multimmit/README.md#limitations).
+These apply to `abci-simplex`. For celestia-app-specific ones see [Running celestia-app](#running-celestia-app). For `abci-multimmit`'s limitations (no double-sign slashing, equal votes instead of stake weights, no downtime slashing, no cross-epoch catch-up or state sync), see [multimmit/README.md](multimmit/README.md#limitations).
 
 
 - **No IBC light client.** The RPC doesn't serve CometBFT light-client headers or commits, so IBC relayers won't work. A simplex light client could reuse the same epoch-hopping verification that state sync uses.

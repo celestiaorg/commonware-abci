@@ -62,6 +62,12 @@ pub struct BlockRecord {
     pub rejected: bool,
     #[prost(message, optional, tag = "10")]
     pub last_commit: Option<pb::CommitInfo>,
+    /// Data square size of the block's data commitment (celestia-app; 0 otherwise).
+    #[prost(uint64, tag = "11")]
+    pub square_size: u64,
+    /// Data root of the block (celestia-app's `data_hash`; empty otherwise).
+    #[prost(bytes = "bytes", tag = "12")]
+    pub data_root: Bytes,
 }
 
 impl BlockRecord {

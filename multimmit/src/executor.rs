@@ -247,6 +247,9 @@ pub fn start(shared: Shared, block_time: Duration, entered: mpsc::UnboundedSende
                 txs,
                 last_commit,
                 misbehavior: Vec::new(),
+                // Sealed batches have no PrepareProposal, hence no data square: data-square
+                // apps (celestia-app) are not supported by abci-multimmit yet.
+                data: None,
             };
             if let Err(err) = driver.finalize(block).await {
                 halt("execution failed", err);

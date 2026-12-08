@@ -43,16 +43,20 @@ use crate::{
     evidence::{Included, MAX_EVIDENCE, MAX_INCLUDED_SIZE},
     transition::{MAX_TRANSITION_SIZE, Transition},
 };
+use commonware_abci::DataCommitment;
 
 /// ed25519 certificates (patched for stake weights and separate signing keys, see `vendor/`).
 pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
 
 /// Maximum number of transactions in a block.
 pub const MAX_TXS: usize = 500;
-/// Maximum size of a single transaction.
-pub const MAX_TX_BYTES: usize = 16 * 1024;
-/// Maximum total transaction bytes in a block (soft limit enforced by the proposer/verifier).
-pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum size of a single transaction (celestia-app's `MaxTxSize`: blob transactions).
+pub const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total transaction bytes in a block (soft limit enforced by the proposer/verifier;
+/// the app's consensus param `block.max_bytes` applies too). celestia-app's default is 32 MiB.
+pub const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum data root length.
+pub const MAX_DATA_ROOT: usize = 64;
 /// Maximum app hash length.
 pub const MAX_APP_HASH: usize = 64;
 
@@ -142,6 +146,9 @@ pub struct Block {
     pub registry: Vec<RegistryTx>,
     /// Epoch transition certificate (only in the first block of an epoch after epoch 0).
     pub transition: Option<Transition>,
+    /// The application's commitment to `txs` from `PrepareProposal` (celestia-app's data square),
+    /// passed back to `ProcessProposal`.
+    pub data: Option<DataCommitment>,
 
     /// Cached digest (not encoded).
     digest: Digest,
@@ -198,10 +205,20 @@ impl Block {
             evidence,
             registry,
             transition,
+            data: None,
             digest: Digest::from([0u8; 32]),
         };
         block.digest = Sha256::hash(&[&block.encode()]);
         block
+    }
+
+    /// Attach the application's data commitment (recomputes the digest).
+    pub fn with_data(mut self, data: Option<DataCommitment>) -> Self {
+        if data.is_some() {
+            self.data = data;
+            self.digest = Sha256::hash(&[&self.encode()]);
+        }
+        self
     }
 
     /// Genesis block, bound to the chain's genesis file.
@@ -235,6 +252,14 @@ impl Write for Block {
         self.evidence.write(buf);
         self.registry.write(buf);
         self.transition.write(buf);
+        match &self.data {
+            None => 0u8.write(buf),
+            Some(d) => {
+                1u8.write(buf);
+                UInt(d.square_size).write(buf);
+                d.data_root.write(buf);
+            }
+        }
     }
 }
 
@@ -251,6 +276,10 @@ impl EncodeSize for Block {
             + self.evidence.encode_size()
             + self.registry.encode_size()
             + self.transition.encode_size()
+            + 1
+            + self.data.as_ref().map_or(0, |d| {
+                UInt(d.square_size).encode_size() + d.data_root.encode_size()
+            })
     }
 }
 
@@ -273,6 +302,14 @@ impl Read for Block {
         let registry =
             Vec::<RegistryTx>::read_cfg(buf, &(RangeCfg::new(0..=MAX_REGISTRY_TXS), ()))?;
         let transition = Option::<Transition>::read_cfg(buf, &())?;
+        let data = match u8::read(buf)? {
+            0 => None,
+            1 => Some(DataCommitment {
+                square_size: UInt::read(buf)?.into(),
+                data_root: Bytes::read_cfg(buf, &RangeCfg::new(1..=MAX_DATA_ROOT))?,
+            }),
+            _ => return Err(Error::Invalid("Block", "data commitment")),
+        };
         Ok(Self::with_payload(
             parent,
             height,
@@ -285,7 +322,8 @@ impl Read for Block {
             evidence,
             registry,
             transition,
-        ))
+        )
+        .with_data(data))
     }
 }
 
@@ -317,7 +355,8 @@ impl commonware_consensus::BoundedBlock for Block {
             + UInt::<u64>::MAX_ENCODE_SIZE
             + 32
             + UInt::<u32>::MAX_ENCODE_SIZE
-            + MAX_TXS * (UInt::<u32>::MAX_ENCODE_SIZE + MAX_TX_BYTES)
+            + MAX_TXS * UInt::<u32>::MAX_ENCODE_SIZE
+            + MAX_BLOCK_BYTES.max(MAX_TX_BYTES)
             + Height::MAX_ENCODE_SIZE
             + 1
             + Height::MAX_ENCODE_SIZE
@@ -332,6 +371,10 @@ impl commonware_consensus::BoundedBlock for Block {
             + MAX_REGISTRY_TXS * MAX_REGISTRY_TX_SIZE
             + 1
             + MAX_TRANSITION_SIZE
+            + 1
+            + UInt::<u64>::MAX_ENCODE_SIZE
+            + UInt::<u32>::MAX_ENCODE_SIZE
+            + MAX_DATA_ROOT
     }
 }
 

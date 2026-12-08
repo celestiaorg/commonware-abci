@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Spin up a Cosmos SDK devnet whose consensus is Commonware simplex (or Multimmit with
-# ENGINE=multimmit; Multimmit needs n >= 5f + 1, e.g. N=6 F=0).
+# ENGINE=multimmit; Multimmit needs n >= 5f + 1, e.g. N=6 F=0). The app is simd, or
+# celestia-app with APP=celestia.
 #
 # Nodes 0..N-1 are genesis validators (stake from STAKES), nodes N..N+F-1 are genesis full nodes
 # (observers). For every node i this starts two processes:
@@ -15,6 +16,14 @@
 #                          start-node i [extra abci-simplex args]|stop-node i|add-node i
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# APP=celestia runs celestia-app (scripts/build-celestia-app.sh) instead of simd.
+APP=${APP:-simd}
+if [ "$APP" = celestia ]; then
+  SIMD=${SIMD:-$ROOT/build/celestia-appd}
+  DENOM=${DENOM:-utia}
+  APP_START_FLAGS=${APP_START_FLAGS:---force-no-bbr}
+  GENTX_FLAGS=${GENTX_FLAGS:---fees 1000utia}
+fi
 SIMD=${SIMD:-$ROOT/build/simd}
 ENGINE=${ENGINE:-simplex}             # simplex | multimmit
 if [ "$ENGINE" = multimmit ]; then
@@ -24,7 +33,10 @@ else
 fi
 N=${N:-4}
 F=${F:-1}
-STAKES=${STAKES:-300,300,100,100}   # voting power per genesis validator (x 10^6 stake)
+STAKES=${STAKES:-300,300,100,100}   # voting power per genesis validator (x 10^6 $DENOM)
+DENOM=${DENOM:-stake}               # bond denom of the app (utia for celestia-appd)
+GENTX_FLAGS=${GENTX_FLAGS:-}          # extra gentx flags (e.g. --fees 1000utia when the app enforces a min gas price)
+APP_START_FLAGS=${APP_START_FLAGS:-}  # extra flags for "$SIMD start" (e.g. --force-no-bbr for celestia-appd)
 CHAIN_ID=${CHAIN_ID:-simplex-devnet-1}
 DEVNET=${DEVNET:-$ROOT/.devnet}
 BLOCK_TIME_MS=${BLOCK_TIME_MS:-1000}
@@ -61,17 +73,17 @@ init() {
   g0="$DEVNET/val0"
   for i in $(seq 0 $((TOTAL - 1))); do
     addr=$("$SIMD" keys show "val$i" -a $KR --home "$DEVNET/val$i")
-    "$SIMD" genesis add-genesis-account "$addr" 1000000000000stake --home "$g0" >/dev/null
+    "$SIMD" genesis add-genesis-account "$addr" 1000000000000$DENOM --home "$g0" >/dev/null
   done
   for who in alice bob; do
     addr=$("$SIMD" keys show "$who" -a $KR --home "$g0")
-    "$SIMD" genesis add-genesis-account "$addr" 1000000000stake --home "$g0" >/dev/null
+    "$SIMD" genesis add-genesis-account "$addr" 1000000000$DENOM --home "$g0" >/dev/null
   done
   mkdir -p "$g0/config/gentx"
   for i in $(seq 0 $((N - 1))); do
     home="$DEVNET/val$i"
     [ "$i" -ne 0 ] && cp "$g0/config/genesis.json" "$home/config/genesis.json"
-    "$SIMD" genesis gentx "val$i" "${stakes[$i]:-100}000000stake" --chain-id "$CHAIN_ID" $KR \
+    "$SIMD" genesis gentx "val$i" "${stakes[$i]:-100}000000$DENOM" --chain-id "$CHAIN_ID" $KR $GENTX_FLAGS \
       --home "$home" --output-document "$g0/config/gentx/val$i.json" >/dev/null 2>&1
   done
   "$SIMD" genesis collect-gentxs --home "$g0" >/dev/null 2>&1
@@ -137,7 +149,7 @@ start_node() {
   shift
   home="$DEVNET/val$i"
   capped "$SIMD_MEM_MAX" "$SIMD" start --home "$home" --with-comet=false --transport socket \
-    --address "tcp://127.0.0.1:$(abci_port "$i")" >>"$home/simd.log" 2>&1 &
+    --address "tcp://127.0.0.1:$(abci_port "$i")" $APP_START_FLAGS >>"$home/simd.log" 2>&1 &
   echo $! >"$home/simd.pid"
   extra=("$@")
   if [ "$i" -ne 0 ]; then
