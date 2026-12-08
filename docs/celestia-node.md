@@ -2,7 +2,7 @@
 
 celestia-node bridge and light nodes run against a celestia-app chain finalized by
 `abci-simplex`, with **light nodes verifying Commonware finalization certificates** and
-sampling data squares as usual. This needs the `commonware` branch of celestia-node (based on
+sampling data squares as usual. This needs the [`commonware` branch of celestia-node](https://github.com/Ferret-san/celestia-node/tree/commonware) (based on
 v0.36.0, which pins celestia-app v11.0.0). Design and wire formats are in
 [celestia-node-plan.md](celestia-node-plan.md).
 
@@ -10,7 +10,7 @@ v0.36.0, which pins celestia-app v11.0.0). Design and wire formats are in
 
 ```sh
 # celestia-node with Commonware header verification
-git clone -b commonware <celestia-node fork> ../celestia-node
+git clone -b commonware https://github.com/Ferret-san/celestia-node ../celestia-node
 (cd ../celestia-node && go build -o build/celestia ./cmd/celestia)
 
 scripts/build-celestia-app.sh && cargo build --release
