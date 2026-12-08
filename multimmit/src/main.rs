@@ -16,6 +16,7 @@ mod config;
 mod executor;
 mod instance;
 mod lanes;
+mod light;
 mod mempool;
 mod shared;
 
@@ -127,6 +128,10 @@ struct StartArgs {
     bootstrappers: Vec<String>,
     #[arg(long, default_value = "127.0.0.1:26657")]
     rpc: SocketAddr,
+    /// Serve celestia-core's gRPC BlockAPI and Commonware light proofs here (for celestia-node
+    /// bridges; point the app's `rpc.grpc_laddr` at it).
+    #[arg(long)]
+    grpc: Option<SocketAddr>,
     #[arg(long, default_value = "abci-multimmit")]
     moniker: String,
 }
@@ -403,6 +408,20 @@ fn start(args: StartArgs) {
             tokio::spawn(async move {
                 if let Err(err) = rpc::serve(driver, cfg).await {
                     error!(?err, "RPC server failed");
+                }
+            });
+        }
+        if let Some(listen) = args.grpc {
+            let driver = driver.clone();
+            let cfg = commonware_abci::grpc::Config {
+                listen,
+                moniker: args.moniker.clone(),
+                validator: Some(vkey.public_key),
+                source: light::source(shared.clone()),
+            };
+            tokio::spawn(async move {
+                if let Err(err) = commonware_abci::grpc::serve(driver, cfg).await {
+                    error!(?err, "gRPC BlockAPI server failed");
                 }
             });
         }

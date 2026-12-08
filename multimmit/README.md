@@ -142,6 +142,28 @@ python3 scripts/join-multimmit.py    # node6 binds and creates a validator, then
 (cd multimmit && cargo test --release)
 ```
 
+The smoke test sends its burst round-robin with consecutive sequence numbers, so give a fresh
+devnet ~40 s before running it: a node that hasn't seen the previous producer blocks yet rejects
+the next sequence in `CheckTx`.
+
+### celestia-app and celestia-node
+
+`APP=celestia` runs celestia-app (see the top-level README's *Running celestia-app*), and
+`abci-multimmit --grpc` serves celestia-node bridges, with light nodes verifying L-QCs:
+
+```sh
+scripts/build-celestia-app.sh
+ENGINE=multimmit APP=celestia N=6 F=1 STAKES=100,100,100,100,100,100 scripts/devnet.sh start
+APP=celestia python3 scripts/smoke-multimmit.py   # + blobs: same data root on every node
+```
+
+Then follow [docs/celestia-node.md](../docs/celestia-node.md#on-multimmit) for the bridge and
+light node. Producers attest the ABCI blocks they executed (block hash, time, data root, app
+hash) in their producer blocks, and validators check those attestations against their own
+execution before voting. Light nodes verify them through L-QCs. This also detects state
+divergence: a diverged node logs `attestation differs from our execution`. Details in
+[docs/multimmit-celestia.md](../docs/multimmit-celestia.md).
+
 ## Vendored patch
 
 `multimmit/vendor/commonware-cryptography` is the pinned `commonware-cryptography` with

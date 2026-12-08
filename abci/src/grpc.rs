@@ -30,6 +30,9 @@ use tonic::{
 use tonic_prost::ProstCodec;
 use tracing::{info, warn};
 
+/// How long `SubscribeNewHeights` waits for a height's light proof before announcing it anyway.
+const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 // ---------------------------------------------------------------------------------------------
 // Messages (celestia-core v0.42 proto/tendermint/rpc/grpc/types.proto)
 // ---------------------------------------------------------------------------------------------
@@ -175,12 +178,26 @@ fn not_found(what: impl std::fmt::Display) -> Status {
 }
 
 impl Ctx {
-    fn record(&self, height: i64) -> Result<BlockRecord, Status> {
+    /// The newest height with a light proof (on Multimmit, proofs follow execution by a few
+    /// producer blocks): what "latest" means to celestia-node, which must verify what it gets.
+    async fn latest_proven(&self) -> Option<i64> {
+        let latest = self.driver.latest_block()?.height;
+        let earliest = self.driver.earliest_height().unwrap_or(1);
+        let mut h = latest;
+        while h >= earliest && h > latest - 256 {
+            if (self.config.source)(h).await.is_some() {
+                return Some(h);
+            }
+            h -= 1;
+        }
+        None
+    }
+
+    async fn record(&self, height: i64) -> Result<BlockRecord, Status> {
         let height = if height <= 0 {
-            self.driver
-                .latest_block()
-                .map(|b| b.height)
-                .ok_or_else(|| not_found("no blocks yet"))?
+            self.latest_proven()
+                .await
+                .ok_or_else(|| not_found("no finalized blocks yet"))?
         } else {
             height
         };
@@ -204,7 +221,7 @@ impl Ctx {
         let lc = self.light(r.height).await?;
         let initial = self.driver.genesis().initial_height;
         let (last_commit, prev_app_hash) = if r.height > initial {
-            let prev = self.record(r.height - 1)?;
+            let prev = self.record(r.height - 1).await?;
             (Some(self.commit_of(&prev).await?), prev.app_hash.clone())
         } else {
             (None, Bytes::new())
@@ -242,7 +259,10 @@ impl Ctx {
 
     async fn status(&self) -> Result<StatusResponse, Status> {
         let d = &self.driver;
-        let latest = d.latest_block();
+        let latest = match self.latest_proven().await {
+            Some(h) => d.block(h),
+            None => None,
+        };
         let earliest = d.earliest_height().and_then(|h| d.block(h));
         let info = d
             .info()
@@ -307,18 +327,29 @@ impl Ctx {
 
     fn new_heights(&self) -> ResStream<NewHeightResponse> {
         let rx = self.driver.subscribe_blocks();
+        let source = self.config.source.clone();
         Box::pin(
-            futures_util::stream::unfold(rx, |mut rx| async move {
+            futures_util::stream::unfold((rx, source), |(mut rx, source)| async move {
                 loop {
                     match rx.recv().await {
                         Ok(b) => {
+                            // Announce a height only once its light proof exists (on Multimmit
+                            // proofs follow execution by a few producer blocks), so bridges never
+                            // fetch a header they cannot verify.
+                            let deadline = tokio::time::Instant::now() + PROOF_WAIT;
+                            while source(b.height).await.is_none() {
+                                if tokio::time::Instant::now() > deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
                             let msg = NewHeightResponse {
                                 height: b.height,
                                 hash: b.hash.clone(),
                                 time: Some(light::timestamp(b.time_ms)),
                                 catching_up: false,
                             };
-                            return Some((Ok(msg), rx));
+                            return Some((Ok(msg), (rx, source)));
                         }
                         // Slow subscriber: skip ahead (the bridge fetches missed heights).
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -436,7 +467,7 @@ where
                 streaming(req, move |r: BlockByHeightRequest| {
                     let ctx = ctx.clone();
                     async move {
-                        let rec = ctx.record(r.height)?;
+                        let rec = ctx.record(r.height).await?;
                         Ok(parts_stream(ctx.block_parts(rec).await?))
                     }
                 })
@@ -457,7 +488,7 @@ where
             "/tendermint.rpc.grpc.BlockAPI/Commit" => unary(req, move |r: HeightRequest| {
                 let ctx = ctx.clone();
                 async move {
-                    let rec = ctx.record(r.height)?;
+                    let rec = ctx.record(r.height).await?;
                     Ok(CommitResponse {
                         commit: Some(ctx.commit_of(&rec).await?),
                     })
@@ -466,7 +497,7 @@ where
             "/tendermint.rpc.grpc.BlockAPI/ValidatorSet" => unary(req, move |r: HeightRequest| {
                 let ctx = ctx.clone();
                 async move {
-                    let rec = ctx.record(r.height)?;
+                    let rec = ctx.record(r.height).await?;
                     let lc = ctx.light(rec.height).await?;
                     let proposer = crate::genesis::address(&rec.proposer);
                     Ok(ValidatorSetResponse {
@@ -519,7 +550,7 @@ where
             "/commonware.light.v1.LightAPI/Proof" => unary(req, move |r: HeightRequest| {
                 let ctx = ctx.clone();
                 async move {
-                    let rec = ctx.record(r.height)?;
+                    let rec = ctx.record(r.height).await?;
                     Ok(ProofResponse {
                         height: rec.height,
                         proof: ctx.light(rec.height).await?.proof,

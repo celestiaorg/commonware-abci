@@ -107,7 +107,7 @@ is still executing the parent) proposes an empty block with the empty square's c
 instead of transactions without a data root.
 
 **celestia-node** (bridge + light nodes, data availability sampling): `abci-simplex --grpc`
-serves celestia-core's gRPC `BlockAPI`, with Tendermint-shaped headers whose commits carry the
+(or `abci-multimmit --grpc`) serves celestia-core's gRPC `BlockAPI`, with Tendermint-shaped headers whose commits carry the
 Commonware finalization certificate's signatures, plus a per-height proof that light clients
 verify them with. See [docs/celestia-node.md](docs/celestia-node.md) for running a bridge and a
 light node against the devnet (`scripts/celestia-node.sh`, `scripts/da-light.py`).
@@ -134,9 +134,10 @@ Limitations specific to celestia-app:
   celestia-app's `CheckTx` returns and the `QuerySequence` ABCI method.
 - **Timeouts.** The timeouts celestia-app returns from `Info`/`InitChain` (`timeout_commit`, …)
   are ignored; block time comes from the genesis `simplex.block_time_ms`.
-- **`abci-multimmit`** doesn't support celestia-app yet: its ABCI blocks are sealed from many
-  producers' blocks without a `PrepareProposal`, so they carry no data root, and celestia-app
-  rejects them (they execute empty).
+- **`abci-multimmit`** runs celestia-app too, with celestia-node bridge and light nodes:
+  every node runs `PrepareProposal` on each sealed batch, and producers attest executed blocks
+  (data root, app hash) in their producer blocks, which light nodes verify through L-QCs. See
+  [docs/multimmit-celestia.md](docs/multimmit-celestia.md).
 
 ## Node commands
 

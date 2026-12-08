@@ -2,7 +2,7 @@
 //! the ABCI mempool (plus pending registry transactions) and verifies other producers' blocks.
 
 use crate::{
-    body::{Block, Body},
+    body::{Attestation, Block, Body, MAX_ATTESTATIONS},
     committee::Suite,
     config::MAX_REGISTRY_TXS,
     lanes,
@@ -41,6 +41,31 @@ pub struct Producer {
     last_timestamp: u64,
     first_seen: HashMap<[u8; 32], Instant>,
     in_flight: HashMap<[u8; 32], Instant>,
+    /// Highest ABCI height this producer attested.
+    last_attested: i64,
+}
+
+/// Attested heights may run ahead of a verifier's own execution by at most this much (it waits
+/// for its execution to catch up before voting); further is invalid.
+const MAX_ATTESTATION_LEAD: i64 = 256;
+
+/// Our attestation of the executed ABCI block at `height` (`None` if not in the local store).
+pub fn attestation(driver: &Driver, height: i64) -> Option<Attestation> {
+    let record = driver.block(height)?;
+    let app_hash = if height > driver.genesis().initial_height {
+        driver.block(height - 1)?.app_hash
+    } else {
+        bytes::Bytes::new()
+    };
+    Some(Attestation {
+        height,
+        block_hash: record.hash[..].try_into().ok()?,
+        parent_hash: record.parent_hash[..].try_into().ok()?,
+        time_ms: record.time_ms,
+        square_size: record.square_size,
+        data_root: record.data_root,
+        app_hash,
+    })
 }
 
 #[derive(Clone)]
@@ -153,6 +178,17 @@ impl App {
                 let mut p = self.producer.lock().unwrap();
                 let timestamp_ms = Driver::now_ms().max(p.last_timestamp);
                 p.last_timestamp = timestamp_ms;
+                // Attest every block executed since our last attestation (the newest ones if we
+                // fell behind): validators check these before voting, which certifies data roots
+                // and app hashes for light clients.
+                let executed = self.shared.driver.state().height;
+                let from = p.last_attested.max(executed - MAX_ATTESTATIONS as i64) + 1;
+                let attestations: Vec<Attestation> = (from..=executed)
+                    .filter_map(|h| attestation(&self.shared.driver, h))
+                    .collect();
+                if let Some(a) = attestations.last() {
+                    p.last_attested = a.height;
+                }
                 p.last_build = Some(now);
                 for tx in &txs {
                     p.in_flight.insert(tx_hash(tx), now);
@@ -161,6 +197,7 @@ impl App {
                     timestamp_ms,
                     txs,
                     registry,
+                    attestations,
                 };
                 return Some(Arc::new(Block::from_context(context, body)));
             }
@@ -208,6 +245,7 @@ impl Automaton for App {
     ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         let (mut response, receiver) = oneshot::channel();
         let marshal = self.marshal.clone();
+        let driver = self.shared.driver.clone();
         tokio::spawn(async move {
             let header = context.header(body);
             let reference = header.block_ref::<Sha256>();
@@ -235,6 +273,38 @@ impl Automaton for App {
                 tokio::select! {
                     _ = response.closed() => return,
                     _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            // Attestations must match our own execution: wait until we have executed each
+            // attested height (the producer did, so we will), then compare.
+            for a in &block.body().attestations {
+                if a.height > driver.state().height + MAX_ATTESTATION_LEAD {
+                    warn!(
+                        height = a.height,
+                        "attestation too far ahead of our execution"
+                    );
+                    let _ = response.send(false);
+                    return;
+                }
+                let mut state = driver.subscribe();
+                while state.borrow().height < a.height {
+                    tokio::select! {
+                        _ = response.closed() => return,
+                        changed = state.changed() => if changed.is_err() { return },
+                    }
+                }
+                if let Some(ours) = attestation(&driver, a.height)
+                    && &ours != a
+                {
+                    warn!(
+                        height = a.height,
+                        producer = header.chain().get(),
+                        ours = ?ours,
+                        theirs = ?a,
+                        "attestation differs from our execution; rejecting producer block"
+                    );
+                    let _ = response.send(false);
+                    return;
                 }
             }
             let _ = response.send(true);

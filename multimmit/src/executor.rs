@@ -164,6 +164,9 @@ pub fn start(shared: Shared, block_time: Duration, entered: mpsc::UnboundedSende
                     if index <= executed {
                         acknowledgement.acknowledge();
                     } else {
+                        if let Err(err) = crate::light::record_block(&shared, &block) {
+                            halt("failed to record producer block", err);
+                        }
                         blocks.push(block);
                         acks.push(acknowledgement);
                         through = index;

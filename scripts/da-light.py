@@ -66,6 +66,44 @@ def pfb(blobs, via=0):
     raise RuntimeError("PFB not committed")
 
 
+def multimmit_attestation(proof):
+    """The attestation a Multimmit proof (kind 2) carries (layout: docs/multimmit-celestia-plan.md)."""
+    u32 = lambda at: int.from_bytes(proof[at:at + 4], "big")
+    epoch, view = int.from_bytes(proof[2:10], "big"), int.from_bytes(proof[10:18], "big")
+    at = 26
+    at += 4 + u32(at)  # vote namespace
+    at += 4 + u32(at)  # leader block
+    votes = u32(at)
+    at += 4
+    for _ in range(votes):
+        at += 32
+        at += 4 + u32(at) + 64
+    headers = u32(at)
+    at += 4
+    for _ in range(headers):
+        at += 4 + u32(at)
+    body = proof[at + 4:at + 4 + u32(at)]
+    entry = u32(at + 4 + len(body))
+    b = 31 + 1 + 8 + 32 + 32
+    n = int.from_bytes(body[b:b + 4], "big")
+    b += 4
+    for i in range(n):
+        height = int.from_bytes(body[b:b + 8], "big", signed=True)
+        b += 8 + 32 + 32 + 8 + 8
+        dl = int.from_bytes(body[b:b + 4], "big")
+        root = body[b + 4:b + 4 + dl]
+        b += 4 + dl
+        al = int.from_bytes(body[b:b + 4], "big")
+        app = body[b + 4:b + 4 + al]
+        b += 4 + al
+        if i == entry:
+            return {"height": height, "data_root": root.hex().upper(), "app_hash": app.hex().upper(),
+                    "votes": votes, "epoch": epoch, "view": view}
+    raise ValueError("no attestation")
+
+
+ENGINE = chain("status")["node_info"]["version"]
+MULTIMMIT = "multimmit" in ENGINE
 cases = [
     [(b"cw-light01", os.urandom(3_000))],
     [(b"cw-light02", os.urandom(200_000)), (b"cw-light03", os.urandom(50_000))],
@@ -89,15 +127,22 @@ for blobs in cases:
           and eh["commit"]["block_id"]["hash"] == chain(f"block?height={height}")["block_id"]["hash"],
           f"light node verified header {height} with a Commonware proof (data root {root[:16]}..., "
           f"square {len(eh['dah']['row_roots']) // 2})")
-    # The header's app hash (state after height - 1) is certified by the block's attestation.
+    # The header's app hash (state after height - 1) is certified by an attestation.
     proof = base64.b64decode(eh["commonware_proof"])
-    hdr = proof[37:]  # version, offset, epoch, view, parent_view, len
-    attested = int.from_bytes(hdr[1 + 32 + 24 + 32 * 3:1 + 32 + 24 + 32 * 3 + 8], "big")
-    offset = int.from_bytes(proof[1:9], "big", signed=True)
-    check(eh["header"]["app_hash"] == chain(f"block?height={height}")["block"]["header"]["app_hash"]
-          and offset + attested == height - 1,
-          f"header {height}: app hash {eh['header']['app_hash'][:16]}... certified by its block's attestation "
-          f"of height {offset + attested}")
+    app_hash_ok = eh["header"]["app_hash"] == chain(f"block?height={height}")["block"]["header"]["app_hash"]
+    if MULTIMMIT:
+        a = multimmit_attestation(proof)
+        check(app_hash_ok and a["height"] == height and a["app_hash"] == eh["header"]["app_hash"]
+              and a["data_root"] == root,
+              f"header {height}: data root and app hash {eh['header']['app_hash'][:16]}... attested in a "
+              f"finalized producer block ({a['votes']} L-QC votes, epoch {a['epoch']} view {a['view']})")
+    else:
+        hdr = proof[37:]  # version, offset, epoch, view, parent_view, len
+        attested = int.from_bytes(hdr[1 + 32 + 24 + 32 * 3:1 + 32 + 24 + 32 * 3 + 8], "big")
+        offset = int.from_bytes(proof[1:9], "big", signed=True)
+        check(app_hash_ok and offset + attested == height - 1,
+              f"header {height}: app hash {eh['header']['app_hash'][:16]}... certified by its block's "
+              f"attestation of height {offset + attested}")
     # DAS past that height.
     deadline = time.time() + 60
     stats = {}
@@ -119,7 +164,8 @@ for blobs in cases:
 # Validator-set change: delegate to node2, then the light node must accept the next epoch's first
 # header (new validator set, verified through the transition certificate) and keep following.
 def epoch(e=None):
-    return chain("simplex_epoch" + (f"?epoch={e}" if e is not None else ""))
+    method = "multimmit_epoch" if MULTIMMIT else "simplex_epoch"
+    return chain(method + (f"?epoch={e}" if e is not None else ""))
 
 
 def light_header(h):
@@ -158,8 +204,14 @@ if target:
         except Exception:
             pass
         time.sleep(1)
-    before, after = light_header(first - 1), light_header(first)
     powers = lambda eh: sorted(int(v["voting_power"]) for v in eh["validator_set"]["validators"])
+    if MULTIMMIT:
+        # A Multimmit header carries the committee of the epoch whose L-QC certified it; L-QCs
+        # trail execution, so the new committee shows up a few heights before the epoch's first.
+        old = sorted(v["power"] for v in epoch(target["epoch"] - 1)["validators"])
+        first = next(h for h in range(first - 32, first + 3)
+                     if powers(light_header(h)) != old and powers(light_header(h - 1)) == old)
+    before, after = light_header(first - 1), light_header(first)
     check(before["header"]["validators_hash"] != after["header"]["validators_hash"]
           and powers(after) == sorted(v["power"] for v in target["validators"]),
           f"light node followed the validator-set change at height {first}: {powers(before)} -> {powers(after)}")

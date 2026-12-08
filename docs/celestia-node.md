@@ -1,10 +1,11 @@
-# celestia-node on abci-simplex
+# celestia-node on Commonware engines
 
 celestia-node bridge and light nodes run against a celestia-app chain finalized by
-`abci-simplex`, with **light nodes verifying Commonware finalization certificates** and
-sampling data squares as usual. This needs the [`commonware` branch of celestia-node](https://github.com/Ferret-san/celestia-node/tree/commonware) (based on
+`abci-simplex` or `abci-multimmit`, with **light nodes verifying Commonware finality** (simplex
+finalization certificates, or Multimmit L-QCs) and sampling data squares as usual. This needs the [`commonware` branch of celestia-node](https://github.com/Ferret-san/celestia-node/tree/commonware) (based on
 v0.36.0, which pins celestia-app v11.0.0). Design and wire formats are in
-[celestia-node-plan.md](celestia-node-plan.md).
+[celestia-node-plan.md](celestia-node-plan.md) (simplex) and
+[multimmit-celestia.md](multimmit-celestia.md) (Multimmit).
 
 ## Run it
 
@@ -35,7 +36,29 @@ and runs:
   them, samples every square and serves `blob.GetAll` with share proofs.
 
 `APP=celestia scripts/devnet.sh` sets up node *i* with the app's gRPC on `9090+10i`,
-`rpc.grpc_laddr = tcp://127.0.0.1:9098+10i` and `abci-simplex --grpc 127.0.0.1:9098+10i`.
+`rpc.grpc_laddr = tcp://127.0.0.1:9098+10i` and `abci-simplex --grpc 127.0.0.1:9098+10i`
+(`abci-multimmit --grpc` with `ENGINE=multimmit`).
+
+### On Multimmit
+
+The same scripts, with a Multimmit devnet (at least 6 validators):
+
+```sh
+(cd multimmit && cargo build --release)
+ENGINE=multimmit APP=celestia N=6 F=1 STAKES=100,100,100,100,100,100 scripts/devnet.sh start
+sleep 20                                        # let the first L-QCs land
+CELESTIA=../celestia-node/build/celestia scripts/celestia-node.sh start
+CELESTIA=../celestia-node/build/celestia scripts/celestia-node.sh status
+#   bridge: head 60, DAS sampled 60 of 60
+#   light: head 60, DAS sampled 60 of 60
+python3 scripts/da-light.py                     # detects Multimmit from the node's version
+(cd ../celestia-node && CW_MM_CORE=127.0.0.1:9090 CW_MM_LIGHT=127.0.0.1:9098 \
+  go test ./core -run TestMultimmitLive -v -count=1)
+```
+
+The bridge's head trails the chain by a few heights: a height is served once a final producer
+block attests it and an L-QC covers that block. How headers are certified differs from simplex:
+see [multimmit-celestia.md](multimmit-celestia.md).
 
 ## What is checked (`scripts/da-light.py`)
 
@@ -98,5 +121,6 @@ any celestia light node trusts its genesis or a trusted hash. From there:
 - **Missing certificates.** A height is served once the node holds its own finalization
   certificate; a node that finalized a block only through a descendant's certificate can't serve
   that height's header.
-- **Engine.** Only `abci-simplex`. `abci-multimmit` blocks carry no data root (see the README).
+- **Multimmit.** Epoch changes use the trusting rule rather than transition certificates, and
+  proofs carry a whole L-QC; see [multimmit-celestia.md](multimmit-celestia.md#limitations).
 - **Blobstream.** `DataRootInclusionProof` is not served.

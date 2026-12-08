@@ -216,7 +216,16 @@ where
             tuning: committee::tuning(block_time + Duration::from_secs(2), block_time / 4),
             automaton: application,
             relay,
-            reporter: marshal,
+            // Marshal orders and delivers; the light reporter records L-QCs for light proofs.
+            reporter: commonware_consensus::Reporters::from((
+                marshal,
+                crate::light::LightReporter::new(
+                    shared.clone(),
+                    committee.codec(),
+                    committee.members.consensus.clone(),
+                    committee.protocol.parameters().namespace(),
+                ),
+            )),
             strategy: node.strategy.clone(),
             critical_strategy: node.critical.clone(),
             blocker: node.oracle.clone(),
