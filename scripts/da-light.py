@@ -89,6 +89,15 @@ for blobs in cases:
           and eh["commit"]["block_id"]["hash"] == chain(f"block?height={height}")["block_id"]["hash"],
           f"light node verified header {height} with a Commonware proof (data root {root[:16]}..., "
           f"square {len(eh['dah']['row_roots']) // 2})")
+    # The header's app hash (state after height - 1) is certified by the block's attestation.
+    proof = base64.b64decode(eh["commonware_proof"])
+    hdr = proof[37:]  # version, offset, epoch, view, parent_view, len
+    attested = int.from_bytes(hdr[1 + 32 + 24 + 32 * 3:1 + 32 + 24 + 32 * 3 + 8], "big")
+    offset = int.from_bytes(proof[1:9], "big", signed=True)
+    check(eh["header"]["app_hash"] == chain(f"block?height={height}")["block"]["header"]["app_hash"]
+          and offset + attested == height - 1,
+          f"header {height}: app hash {eh['header']['app_hash'][:16]}... certified by its block's attestation "
+          f"of height {offset + attested}")
     # DAS past that height.
     deadline = time.time() + 60
     stats = {}

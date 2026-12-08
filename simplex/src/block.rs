@@ -58,7 +58,7 @@ pub const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum data root length.
 pub const MAX_DATA_ROOT: usize = 64;
 /// Version of [`Block::header_bytes`].
-pub const LIGHT_HEADER_VERSION: u8 = 1;
+pub const LIGHT_HEADER_VERSION: u8 = 2;
 /// Maximum app hash length.
 pub const MAX_APP_HASH: usize = 64;
 
@@ -299,6 +299,7 @@ impl Block {
     /// ```text
     /// version u8 (= 1) | parent [32] | height u64 | timestamp_ms u64 | view u64 | proposer [32]
     /// | txs_digest [32] | body_digest [32]
+    /// | attested u64 | attestation: 0u8 | 1u8 height u64, len, app_hash
     /// | data: 0u8 | 1u8 square_size u64, len, data_root
     /// | transition: 0u8 | 1u8 epoch u64, height u64, block [32], len, app_hash,
     ///                       len, epoch_config (Commonware encoding), n u32, n x (key [32], sig [64])
@@ -317,6 +318,18 @@ impl Block {
         b.extend_from_slice(&self.proposer);
         b.extend_from_slice(self.txs_digest().as_ref());
         b.extend_from_slice(self.body_digest().as_ref());
+        // The attestation's claim, in the clear: validators only vote for a block after checking
+        // that executing `height` gave them `app_hash`, so a certified block certifies this state
+        // root for light clients (`body_digest` covers the attestation's certificate and votes).
+        b.extend_from_slice(&self.attested.get().to_be_bytes());
+        match &self.attestation {
+            None => b.push(0),
+            Some(a) => {
+                b.push(1);
+                b.extend_from_slice(&a.height.get().to_be_bytes());
+                bytes(&mut b, &a.app_hash);
+            }
+        }
         match &self.data {
             None => b.push(0),
             Some(d) => {

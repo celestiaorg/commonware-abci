@@ -62,7 +62,7 @@ root and epoch transition from it. (Consensus format change: existing devnets mu
 | `Commit.BlockID.Hash` (= `ExtendedHeader.Hash()`) | the block's simplex digest |
 | `DataHash` | data root from `PrepareProposal` |
 | `ValidatorsHash`, `NextValidatorsHash` | Tendermint hash of the epoch's validator set (next: the set of the epoch containing height+1, if known) |
-| `AppHash` | app hash after the parent (not certified; celestia-node does not use it for DA) |
+| `AppHash` | app hash after the parent; certified by the block's attestation when it attests the parent (light header v2) |
 | `ProposerAddress` | proposer's consensus address |
 | `Commit.Signatures` | the certificate's ed25519 signatures as `CommitSig{flag commit, address, time, sig}`; absent for non-signers |
 
@@ -114,8 +114,11 @@ parent is simplex's genesis block, which has no header).
 3. Devnet: bridge + light node, DASer sampling to head, `blob.Get` via the light node, epoch
    change while the light node follows, tampered header rejected. Scripted in e2e.
 
-## Out of scope (for now)
+App hashes (added after the milestones): light header v2 exposes `attested` and the block's
+attestation (height, app hash), which validators check against their own state before voting.
+A header's `AppHash` must match its block's attestation when the block attests its parent; other
+headers' app hashes can be checked against a later attesting header.
 
-- Certifying `AppHash` (possible later via block attestations).
+## Out of scope (for now)
 - Fraud proofs / BEFP for bad encoding (unchanged celestia-node behaviour applies).
 - `DataRootInclusionProof` (Blobstream) RPC.

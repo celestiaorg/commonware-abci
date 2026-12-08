@@ -40,7 +40,8 @@ and runs:
 ## What is checked (`scripts/da-light.py`)
 
 - PayForBlobs of 3 KB, 200 KB + 50 KB and 1 MB: the light node's header at each height carries a
-  Commonware proof and the chain's data root; DAS samples through it with no failures;
+  Commonware proof, the chain's data root, and the chain's app hash, certified by the block's
+  attestation of the previous height; DAS samples through it with no failures;
   `blob.GetAll` on the light node returns the exact blob bytes (squares 4, 32, 64).
 - A delegation changes the validator set at the next epoch: the light node accepts the epoch's
   first header (new set, certified by the transition certificate of the previous epoch's
@@ -51,12 +52,14 @@ In the celestia-node fork:
 - `go test ./header -run Commonware`: 45 recorded devnet headers (2 epoch transitions) validate
   and chain; a self-consistent header signed by a forged validator set passes `Validate` but is
   rejected by `Verify`; forged and under-signed transition certificates are rejected; a header
-  without its proof is rejected.
+  without its proof is rejected; app hashes verify against attesting headers and forged ones
+  don't.
 - `CW_CORE=127.0.0.1:9090 CW_LIGHT=127.0.0.1:9098 go test ./core -run TestCommonwareLive`: every
   header of a live devnet (hundreds of heights, 20 epoch transitions) is built with the bridge's
   real fetcher and constructor, round-trips the wire format, validates and chains; tampering with
-  the data hash, time, parent, a signature, the signer set, the proof's view or header bytes, or
-  the height is rejected.
+  the data hash, time, parent, a signature, the signer set, the proof's view or header bytes, the
+  app hash, or the height is rejected; every attestation certifies the app hash of the header it
+  covers (60 of 61 headers on a fresh devnet: all blocks attest their parent).
 - celestia-node's existing `header`, `core` and `nodebuilder/core` suites pass unchanged
   (Tendermint chains are verified exactly as before).
 
@@ -69,6 +72,15 @@ any celestia light node trusts its genesis or a trusted hash. From there:
   over simplex's finalize vote for the block digest, `sha256(light header)`; the light header binds
   the height, time, parent, proposer and **data root**. Signers must hold more than 2/3 of the
   epoch's voting power.
+- **App hashes.** Simplex finalizes a block before executing it, so a block can't commit to the
+  state after its parent when it is proposed. Blocks instead carry an *attestation* ("executing
+  height k gave app hash X"), and validators only vote for a block after checking the attested
+  app hash against their own state. The light header exposes the attestation, so a certified
+  block certifies that state root. When a block attests its parent (every block on the devnet,
+  after the first), the header's `AppHash` must equal it, or `Validate` rejects the header.
+  Otherwise `VerifyCommonwareAppHash(target, attester)` checks a header's `AppHash` against a
+  later header that attests it, and `ExtendedHeader.CommonwareAppHash()` returns the certified
+  (height, app hash) of any verified header.
 - Validator sets change only between epochs, through transition certificates signed by more than
   2/3 of the previous epoch's power. `NextValidatorsHash` (not certified) is never trusted.
 - Skipping verification (non-adjacent headers in a later epoch) uses Tendermint's trusting rule:
@@ -79,8 +91,10 @@ any celestia light node trusts its genesis or a trusted hash. From there:
 
 - **Fork.** Header verification lives on a celestia-node branch; stock celestia-node rejects these
   headers (they are not Tendermint commits).
-- **App hash.** Headers' `AppHash` is not certified for light clients (celestia-node's DA path
-  does not use it). Block attestations could certify it later.
+- **App hash lag.** A header's `AppHash` is certified by its own block only when that block
+  attests its parent. If execution falls behind, the attestation covers an older height, and the
+  header's `AppHash` is certified later, by the block that attests it
+  (`VerifyCommonwareAppHash`).
 - **Missing certificates.** A height is served once the node holds its own finalization
   certificate; a node that finalized a block only through a descendant's certificate can't serve
   that height's header.
