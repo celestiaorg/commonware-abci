@@ -60,8 +60,9 @@ const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_024);
 
 /// Per producer block (ABCI block limits are applied when sealing).
 const MAX_BLOCK_TXS: usize = 2_000;
-const MAX_TX_BYTES: usize = 64 * 1024;
-const MAX_BODY_TX_BYTES: usize = 1024 * 1024;
+/// celestia-app's `MaxTxSize` (blob transactions).
+const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BODY_TX_BYTES: usize = 8 * 1024 * 1024;
 /// Most peers one node tracks (validators + observers of the tracked epochs).
 const MAX_PEERS: NonZeroUsize = NZUsize!(32);
 

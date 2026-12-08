@@ -34,7 +34,7 @@ use crate::{
     config::EpochConfig,
     shared::{Epochs, Shared},
 };
-use commonware_abci::{CommitVote, Driver, FinalizedBlock};
+use commonware_abci::{CommitVote, Driver, FinalizedBlock, ProposalContext};
 use commonware_actor::Feedback;
 use commonware_consensus::{Reporter, multimmit::marshal::Update};
 use commonware_cryptography::{Hasher as _, Sha256};
@@ -238,18 +238,31 @@ pub fn start(shared: Shared, block_time: Duration, entered: mpsc::UnboundedSende
             if let Err(err) = driver.put_meta(&sealed_key(height), &mark) {
                 halt("failed to record sealed batch", err);
             }
-            let (n_blocks, n_txs) = (blocks.len(), txs.len());
+            let n_blocks = blocks.len();
+            // Every node runs PrepareProposal on the sealed batch itself (there is no single
+            // proposer): data-square apps (celestia-app) build the block's square here, and every
+            // node gets the same square and data root.
+            let ctx = ProposalContext {
+                height,
+                time_ms,
+                proposer,
+                parent_hash: state.block_hash,
+                hash: Some(hash),
+            };
+            let prepared = match driver.prepare_sealed(&ctx, txs).await {
+                Ok(p) => p,
+                Err(err) => halt("PrepareProposal on a sealed batch failed", err),
+            };
+            let n_txs = prepared.txs.len();
             let block = FinalizedBlock {
                 height,
                 time_ms,
                 hash,
                 proposer,
-                txs,
+                txs: prepared.txs,
                 last_commit,
                 misbehavior: Vec::new(),
-                // Sealed batches have no PrepareProposal, hence no data square: data-square
-                // apps (celestia-app) are not supported by abci-multimmit yet.
-                data: None,
+                data: prepared.data,
             };
             if let Err(err) = driver.finalize(block).await {
                 halt("execution failed", err);

@@ -583,6 +583,44 @@ impl Driver {
         }
     }
 
+    /// `PrepareProposal` on a given transaction list, for engines whose blocks every node assembles
+    /// deterministically instead of one proposer building them (Multimmit's sealed batches).
+    ///
+    /// Data-square apps (celestia-app) build the block's data square here and may drop
+    /// transactions (invalid ones, or ones that don't fit the square): every node gets the same
+    /// result because celestia-app's `PrepareProposal` is a deterministic function of the state and
+    /// the input (its `ProcessProposal` re-derives the square on every node). Dropped transactions
+    /// stay in the mempool. Other apps get `txs` back unchanged, without a call.
+    pub async fn prepare_sealed(
+        &self,
+        ctx: &ProposalContext,
+        txs: Vec<Bytes>,
+    ) -> anyhow::Result<Proposal> {
+        if !self.inner.data_square {
+            return Ok(Proposal { txs, data: None });
+        }
+        let _guard = self
+            .lock_at_parent(ctx, Duration::from_secs(60))
+            .await
+            .with_context(|| format!("app not at the parent of height {}", ctx.height))?;
+        let req = pb::RequestPrepareProposal {
+            max_tx_bytes: self.max_block_bytes() as i64,
+            txs,
+            local_last_commit: Some(pb::ExtendedCommitInfo::default()),
+            misbehavior: vec![],
+            height: ctx.height,
+            time: Some(ms_to_timestamp(ctx.time_ms)),
+            next_validators_hash: self.validators_hash(),
+            proposer_address: Bytes::copy_from_slice(&address(&ctx.proposer)),
+        };
+        let (res, data) = self.inner.consensus.prepare_proposal(req).await?;
+        let data = data.context("data-square app returned no data commitment")?;
+        Ok(Proposal {
+            txs: res.txs,
+            data: Some(data),
+        })
+    }
+
     /// Early (pre-vote) `ProcessProposal` check.
     ///
     /// Returns `Ok(None)` if the app is not at the block's parent after waiting up to `wait`.
