@@ -25,6 +25,7 @@ Topology: 4 genesis validators with stake 300/300/100/100 (node0-3), 1 genesis f
     hash), restores an SDK snapshot certified by one, and follows the chain.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -329,9 +330,10 @@ def phase_blobs():
     ]
     for k, (via, blobs) in enumerate(cases):
         path = os.path.join(tmp, f"blobs-{k}.json")
+        datas = [os.urandom(size) for _, size in blobs]
         with open(path, "w") as f:
-            json.dump({"Blobs": [{"namespaceID": ns, "blob": "0x" + os.urandom(size).hex()}
-                                 for ns, size in blobs]}, f)
+            json.dump({"Blobs": [{"namespaceID": ns, "blob": "0x" + d.hex()}
+                                 for (ns, _), d in zip(blobs, datas)]}, f)
         size = sum(s for _, s in blobs)
         # ~8 gas per blob byte (rounded up to shares) plus a fixed cost; nodes' local minimum gas
         # price is 0.004 utia/gas.
@@ -353,6 +355,15 @@ def phase_blobs():
               and len(root) == 64 and int(square) > 1,
               f"PayForBlobs of {len(blobs)} blob(s), {size} bytes, sent via node{via}: committed at "
               f"height {hgt}, square size {square}, same data root {root[:16]}... on all {N + F} nodes")
+        # /block serves the BlobTx as proposed (blobs included) on every node; /tx serves the
+        # executed inner transaction, hashing to the tx hash (as celestia-core).
+        stored = [[base64.b64decode(t) for t in b["data"]["txs"]] for b in blocks]
+        inner = base64.b64decode(r.get("tx", ""))
+        check(ok and all(any(all(d in t for d in datas) for t in txs) for txs in stored)
+              and inner and all(d not in inner for d in datas)
+              and hashlib.sha256(inner).hexdigest().upper() == h,
+              f"/block returns the blob data on all {N + F} nodes; /tx returns the inner tx "
+              f"({len(inner)} bytes, sha256 = tx hash)")
     common = min(height(i) for i in range(N + F))
     diff = [h for h in range(1, common + 1)
             if len({rpc(i, "block", height=h)["result"]["block"]["header"]["data_hash"]

@@ -760,7 +760,13 @@ impl Driver {
             parent_hash: Bytes::copy_from_slice(&prev.block_hash),
             time_ms: block.time_ms,
             proposer: Bytes::copy_from_slice(&block.proposer),
-            txs: txs.clone(),
+            // The block's transactions as proposed, BlobTx wrappers (and so blob data) included,
+            // like celestia-core's block store: the data square must be rebuildable from them.
+            txs: if accepted {
+                block.txs.clone()
+            } else {
+                Vec::new()
+            },
             result: Some(result),
             app_hash: app_hash.clone(),
             rejected: !accepted,

@@ -82,6 +82,13 @@ impl BlockRecord {
             .unwrap_or_default()
     }
 
+    /// Transaction `index` as executed by `FinalizeBlock`: a celestia `BlobTx` without its blobs
+    /// (what celestia-core indexes and returns from `/tx` and `Tx` events).
+    pub fn executed_tx(&self, index: u32) -> Bytes {
+        let tx = &self.txs[index as usize];
+        crate::proto_wire::unwrap_blob_tx(tx).unwrap_or_else(|| tx.clone())
+    }
+
     /// Events of transaction `index` in CometBFT's composite-key form.
     pub fn tx_events(&self, index: u32) -> Events {
         let mut ev = Events::new();

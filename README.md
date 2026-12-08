@@ -93,7 +93,9 @@ celestia-core extends ABCI, and the driver implements those extensions:
 - **Blob transactions.** As in celestia-core, `BlobTx` wrappers go to `CheckTx`,
   `PrepareProposal` and `ProcessProposal` whole, but `FinalizeBlock` receives only the inner SDK
   transaction (the blobs are committed by the data root, not executed). A `BlobTx` hashes as its
-  inner transaction (`tx` lookups by hash match celestia-core).
+  inner transaction (`tx` lookups by hash match celestia-core). As in celestia-core, `/block` returns the transactions as proposed (blobs
+  included, so the data square can be rebuilt), while `/tx` and `Tx` events return the executed
+  inner transaction.
 - **Sizes.** Transactions may be up to 8 MiB (celestia's `MaxTxSize`) and blocks up to the
   app's `block.max_bytes` (32 MiB by default). The e2e test submits a 1.5 MB blob through the full
   node.
@@ -114,10 +116,9 @@ which all pass unchanged (x/evidence slashes celestia's 2% for double signing):
 
 Limitations specific to celestia-app:
 
-- **No celestia-node / DA sampling.** Light and bridge nodes read blocks, extended data squares
-  and share proofs from celestia-core's gRPC and RPC (`prove_shares`,
-  `data_root_inclusion_proof`, …), which this RPC doesn't serve. The block RPC returns the
-  executed (inner) transactions, not the blobs.
+- **No celestia-node / DA sampling yet.** Bridge nodes read blocks, commits and validator sets
+  from celestia-core's gRPC `BlockAPI`, which isn't served yet, and light nodes verify headers
+  with Tendermint commits, which Commonware certificates aren't (work in progress).
 - **No app-version upgrades.** The standalone build embeds only the latest app version, and the
   driver doesn't follow app-version changes signalled through x/signal. Upgrading means
   replacing the binary on every node at the same height.

@@ -265,7 +265,7 @@ fn tx_json(block: &BlockRecord, index: u32) -> Value {
         "height": block.height.to_string(),
         "index": index,
         "tx_result": exec_tx_result_json(&result),
-        "tx": B64.encode(tx),
+        "tx": B64.encode(block.executed_tx(index)),
     })
 }
 
@@ -707,7 +707,7 @@ fn events_for(ctx: &Ctx, block: &BlockRecord, subs: &[Subscription]) -> Vec<Valu
                     json!({"type": "tendermint/event/Tx", "value": {"TxResult": {
                         "height": block.height.to_string(),
                         "index": i,
-                        "tx": B64.encode(&block.txs[i]),
+                        "tx": B64.encode(block.executed_tx(i as u32)),
                         "result": exec_tx_result_json(&block.tx_result(i as u32)),
                     }}}),
                     ev,
