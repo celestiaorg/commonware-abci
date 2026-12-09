@@ -275,7 +275,9 @@ pub fn block(i: HeaderInputs<'_>) -> Block {
         chain_id: i.chain_id.to_string(),
         height: r.height,
         time: Some(timestamp(r.time_ms)),
-        last_block_id: Some(if r.parent_hash.is_empty() {
+        // Height 1 has no previous block (as in Tendermint, which tendermint-rs enforces): the
+        // parent there is the engine's genesis, which has no header.
+        last_block_id: Some(if r.parent_hash.is_empty() || r.height == 1 {
             pb::types::BlockId::default()
         } else {
             block_id(&r.parent_hash)

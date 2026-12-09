@@ -26,10 +26,12 @@ genesis_hash() {
   curl -sf "$CHAIN_RPC/block?height=1" | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"]["block_id"]["hash"])'
 }
 
-# Listen on localhost only, on our own port, and announce it (localhost is not announced by
-# default).
+# Listen on LISTEN_IP (localhost by default) on our own port, over TCP, QUIC and WebTransport
+# (what browser nodes such as Lumina dial), and announce it (localhost is not announced by default).
+LISTEN_IP=${LISTEN_IP:-127.0.0.1}
 set_p2p_port() {
-  sed -i "s|^  ListenAddresses = .*|  ListenAddresses = [\"/ip4/127.0.0.1/tcp/$2\", \"/ip4/127.0.0.1/udp/$2/quic-v1\"]|; s|^  NoAnnounceAddresses = .*|  NoAnnounceAddresses = []|" "$1/config.toml"
+  local a="/ip4/$LISTEN_IP"
+  sed -i "s|^  ListenAddresses = .*|  ListenAddresses = [\"$a/tcp/$2\", \"$a/udp/$2/quic-v1\", \"$a/udp/$2/quic-v1/webtransport\"]|; s|^  NoAnnounceAddresses = .*|  NoAnnounceAddresses = []|" "$1/config.toml"
 }
 
 rpc() { # rpc PORT METHOD [PARAMS_JSON]

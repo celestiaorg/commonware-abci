@@ -539,7 +539,7 @@ fn block_json(ctx: &Ctx, b: &BlockRecord) -> Value {
                 "chain_id": d.chain_id(),
                 "height": b.height.to_string(),
                 "time": rfc3339(b.time_ms),
-                "last_block_id": block_id(&b.parent_hash),
+                "last_block_id": if b.height == 1 { block_id(&[]) } else { block_id(&b.parent_hash) },
                 "last_commit_hash": "",
                 "data_hash": hexu(&b.data_root),
                 "validators_hash": "",
