@@ -104,6 +104,11 @@ any celestia light node trusts its genesis or a trusted hash. From there:
   Otherwise `VerifyCommonwareAppHash(target, attester)` checks a header's `AppHash` against a
   later header that attests it, and `ExtendedHeader.CommonwareAppHash()` returns the certified
   (height, app hash) of any verified header.
+- **Blocks without their own certificate.** Simplex can finalize a block through a descendant's
+  certificate (its own finalize votes never reached a quorum). Its proof (version 3) carries that
+  certificate plus the light headers from the certified block down to it, each the parent of the
+  previous by digest, so the certificate covers the whole chain. Version 1 is a block with its own
+  certificate; 2 is the Multimmit proof kind.
 - Validator sets change only between epochs, through transition certificates signed by more than
   2/3 of the previous epoch's power. `NextValidatorsHash` (not certified) is never trusted.
 - Skipping verification (non-adjacent headers in a later epoch) uses Tendermint's trusting rule:
@@ -118,9 +123,10 @@ any celestia light node trusts its genesis or a trusted hash. From there:
   attests its parent. If execution falls behind, the attestation covers an older height, and the
   header's `AppHash` is certified later, by the block that attests it
   (`VerifyCommonwareAppHash`).
-- **Missing certificates.** A height is served once the node holds its own finalization
-  certificate; a node that finalized a block only through a descendant's certificate can't serve
-  that height's header.
+- **Backfilled heights.** A node serves a height's proof from finalization certificates it stored
+  while running. A node that caught up by backfill (joined late, or restarted) has none for the
+  heights it backfilled and can't serve them, so point the bridge at a node that ran through
+  them ([devnet-deploy.md](devnet-deploy.md#lessons-read-before-changing-the-setup)).
 - **Multimmit.** Epoch changes use the trusting rule rather than transition certificates, and
   proofs carry a whole L-QC; see [multimmit-celestia.md](multimmit-celestia.md#limitations).
 - **Blobstream.** `DataRootInclusionProof` is not served.

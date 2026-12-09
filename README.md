@@ -33,6 +33,8 @@ In ABCI, the **application is the server** (the SDK listens on `:26658`) and the
 | `scripts/build-celestia-app.sh` | Builds celestia-app (standalone, v11.0.0 by default) into `build/celestia-appd`. |
 | `scripts/celestia-node.sh`, `scripts/da-light.py` | Run a celestia-node bridge + light node against an `APP=celestia` devnet, and check blobs and sampling on the light node ([docs/celestia-node.md](docs/celestia-node.md)). |
 | `scripts/devnet.sh` | Starts and stops N stake-weighted validators plus F full nodes (`simd` + `abci-simplex` each; `abci-multimmit` with `ENGINE=multimmit`; `celestia-appd` with `APP=celestia`). Also adds nodes after genesis. |
+| `explorer/` | Browser explorer: live blocks, validator map, and a Lumina light node (wasm) in the page that verifies Commonware certificates and samples each data square, drawn cell by cell ([explorer/README.md](explorer/README.md)). |
+| `scripts/deploy/` | Public devnet on Vultr across regions, with bridge, blob generator and explorer (`vultr.py up/status/down`), and binary rollouts (`rollout.sh`) ([docs/devnet-deploy.md](docs/devnet-deploy.md)). |
 | `scripts/e2e.py` | End-to-end test of simplex (see below), against `simd` or, with `APP=celestia`, celestia-app. |
 | `scripts/smoke-multimmit.py`, `scripts/join-multimmit.py` | Multimmit devnet tests: tx ordering and app-hash agreement; validators joining and leaving across epochs. |
 
