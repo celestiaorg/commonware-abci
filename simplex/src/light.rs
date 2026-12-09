@@ -11,36 +11,56 @@ use commonware_utils::union;
 use std::sync::Arc;
 use tracing::warn;
 
-/// Version of the [`Proof`] encoding.
+/// Version of the [`Proof`] encoding for a block with its own finalization certificate.
 pub const PROOF_VERSION: u8 = 1;
+/// Version for a block finalized through a descendant's certificate.
+pub const PROOF_VERSION_CHAIN: u8 = 3; // 2 is the Multimmit proof kind
+/// How far ahead (within the epoch) to look for a descendant's certificate.
+const MAX_CHAIN: u64 = 256;
 
 /// What a light client needs besides the Tendermint-shaped header/commit/validator set:
 ///
 /// ```text
-/// version u8 (= 1) | height_offset i64 | epoch u64 | view u64 | parent_view u64
-/// | header_len u32 | header_bytes (`Block::header_bytes`)
+/// v1: version u8 (= 1) | height_offset i64 | epoch u64 | view u64 | parent_view u64
+///     | header_len u32 | header_bytes (`Block::header_bytes`)
+/// v3: version u8 (= 3) | height_offset i64 | epoch u64 | view u64 | parent_view u64
+///     | n u32 | n x (len u32, header_bytes)     certified block first, target block last
 /// ```
 ///
 /// (big-endian). The certificate signs `Finalize(Proposal{Round{epoch, view}, parent_view,
-/// sha256(header_bytes)})`; ABCI height = `height_offset + header.height`.
+/// sha256(first header)})`; ABCI height = `height_offset + target.height`. In v3 each header's
+/// parent digest is the sha256 of the next one, so the certificate finalizes the whole chain down
+/// to the target: simplex finalizes a block whose own finalize votes never reached a quorum
+/// through a descendant's certificate, and no certificate for it exists anywhere.
 pub struct Proof {
     pub height_offset: i64,
     pub epoch: u64,
     pub view: u64,
     pub parent_view: u64,
-    pub header: Vec<u8>,
+    /// Certified block first, target block last (one header: the target is certified).
+    pub headers: Vec<Vec<u8>>,
 }
 
 impl Proof {
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(37 + self.header.len());
-        b.push(PROOF_VERSION);
+        let len: usize = self.headers.iter().map(|h| h.len() + 4).sum();
+        let mut b = Vec::with_capacity(37 + len);
+        b.push(if self.headers.len() == 1 {
+            PROOF_VERSION
+        } else {
+            PROOF_VERSION_CHAIN
+        });
         b.extend_from_slice(&self.height_offset.to_be_bytes());
         b.extend_from_slice(&self.epoch.to_be_bytes());
         b.extend_from_slice(&self.view.to_be_bytes());
         b.extend_from_slice(&self.parent_view.to_be_bytes());
-        b.extend_from_slice(&(self.header.len() as u32).to_be_bytes());
-        b.extend_from_slice(&self.header);
+        if self.headers.len() != 1 {
+            b.extend_from_slice(&(self.headers.len() as u32).to_be_bytes());
+        }
+        for h in &self.headers {
+            b.extend_from_slice(&(h.len() as u32).to_be_bytes());
+            b.extend_from_slice(h);
+        }
         b
     }
 }
@@ -81,12 +101,41 @@ pub fn source(shared: Shared, marshal: MarshalCell) -> LightSource {
             let m = marshal.get()?;
             let height = Height::new(ch);
             let block = m.get_block(height).await?;
-            let block = block.inner();
-            let fin = m.get_finalization(height).await?;
-            if fin.proposal.payload != block.digest() {
+            let block = block.inner().clone();
+            // The block's own certificate, or the nearest descendant's within the epoch (a
+            // block finalized implicitly has none) with the chain of headers down to it.
+            let last = shared.epochs.last(shared.epochs.epoch_of(height));
+            let mut headers = vec![block.header_bytes()];
+            let mut child = block.clone();
+            let mut found = m
+                .get_finalization(height)
+                .await
+                .map(|f| (f, block.digest()));
+            let mut next = ch;
+            while found.is_none() {
+                next += 1;
+                if next > last.get() || next > ch + MAX_CHAIN {
+                    return None;
+                }
+                let b = m.get_block(Height::new(next)).await?;
+                let b = b.inner().clone();
+                if b.parent != child.digest() {
+                    warn!(height = h, "finalized chain does not link");
+                    return None;
+                }
+                headers.push(b.header_bytes());
+                found = m
+                    .get_finalization(Height::new(next))
+                    .await
+                    .map(|f| (f, b.digest()));
+                child = b;
+            }
+            let (fin, certified) = found?;
+            if fin.proposal.payload != certified {
                 warn!(height = h, "finalization does not match the stored block");
                 return None;
             }
+            headers.reverse();
             let epoch = fin.proposal.round.epoch();
             let view = fin.proposal.round.view().get();
             let parent_view = fin.proposal.parent.get();
@@ -126,7 +175,7 @@ pub fn source(shared: Shared, marshal: MarshalCell) -> LightSource {
                 epoch: epoch.get(),
                 view,
                 parent_view,
-                header: block.header_bytes(),
+                headers,
             };
             Some(LightCommit {
                 round: view.min(i32::MAX as u64) as i32,

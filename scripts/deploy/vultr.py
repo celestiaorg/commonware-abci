@@ -244,6 +244,10 @@ def node_unit(s, i):
     app = f"""[Unit]
 Description=celestia-appd (node{i})
 After=network-online.target
+# The app must never outlive its consensus node: a node that restarts replays the block it was
+# executing, and an app still holding that block's uncommitted state (the SDK reuses it) computes a
+# different app hash. Stopping or crashing the node stops the app; starting the node starts it.
+BindsTo=cw-node{i}.service
 [Service]
 Environment=HOME=/root
 ExecStart={REMOTE}/bin/celestia-appd start --home {home} --with-comet=false --transport socket --address tcp://127.0.0.1:{abci_port(i)} --force-no-bbr
