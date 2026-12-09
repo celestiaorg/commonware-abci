@@ -18,6 +18,8 @@ const state = {
   samplesBad: 0,
   took: [],
   tiles: new Map(), // height -> {el, canvas, width, cells}
+  focus: null, // height shown in the large square
+  pinned: false, // the user clicked a tile
 };
 
 async function rpc(method, params = {}) {
@@ -178,23 +180,22 @@ function tile(height, width) {
   const el = document.createElement("div");
   el.className = "tile";
   const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = width;
+  canvas.width = 208;
+  canvas.height = 208;
   el.innerHTML = `<div class="h"><b>#${height}</b><span class="dim">${width}×${width}</span></div>`;
   el.appendChild(canvas);
   const f = document.createElement("div");
   f.className = "f";
   f.innerHTML = `<span>sampling…</span><span></span>`;
   el.appendChild(f);
-  // Quadrants: the original data (top-left) and the erasure-coded extension.
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#1b2129";
-  ctx.fillRect(0, 0, width, width);
-  ctx.fillStyle = "#151a20";
-  ctx.fillRect(width / 2, 0, width / 2, width / 2);
-  ctx.fillRect(0, width / 2, width, width / 2);
-  t = { el, canvas, ctx, width, foot: f, cells: new Map(), done: false, failed: false };
+  t = { el, canvas, ctx, width, height, foot: f, cells: new Map(), log: [], start: performance.now(), done: false, failed: false };
   state.tiles.set(height, t);
+  drawSquare(ctx, 208, t);
+  canvas.onclick = () => {
+    state.pinned = state.focus !== height || !state.pinned;
+    setFocus(state.pinned ? height : newestTile());
+  };
   // Keep tiles ordered by height, newest first.
   const tiles = $("tiles");
   const after = [...tiles.children].find((c) => Number(c.dataset.h) < height);
@@ -202,16 +203,120 @@ function tile(height, width) {
   tiles.insertBefore(el, after || null);
   while (tiles.children.length > 40) {
     const last = tiles.lastChild;
-    state.tiles.delete(Number(last.dataset.h));
+    const h = Number(last.dataset.h);
+    if (h === state.focus && state.pinned) break;
+    state.tiles.delete(h);
     last.remove();
   }
   updateRowStatus(height);
   return t;
 }
 
-function paint(t, row, col, color) {
-  t.ctx.fillStyle = color;
-  t.ctx.fillRect(col, row, 1, 1);
+const COLORS = { pending: "#7c5cff", ok: "#39d98a", bad: "#ff5c7a" };
+
+// Draws a 2k x 2k extended data square at `size` px: quadrants, cell grid, sampled cells.
+// `now` (ms) makes cells sampled in the last second glow.
+function drawSquare(ctx, size, t, now) {
+  const w = t.width;
+  const cell = size / w;
+  const half = size / 2;
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = "#1a2028";
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = "#2a3340"; // original data (Q0)
+  ctx.fillRect(0, 0, half, half);
+  if (cell >= 3) {
+    ctx.strokeStyle = "#0e1216";
+    ctx.lineWidth = Math.max(1, Math.min(2, cell / 12));
+    ctx.beginPath();
+    for (let i = 1; i < w; i++) {
+      ctx.moveTo(i * cell, 0);
+      ctx.lineTo(i * cell, size);
+      ctx.moveTo(0, i * cell);
+      ctx.lineTo(size, i * cell);
+    }
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "#7d8a9955"; // quadrant boundaries
+  ctx.lineWidth = Math.max(1, size / 200);
+  ctx.beginPath();
+  ctx.moveTo(half, 0);
+  ctx.lineTo(half, size);
+  ctx.moveTo(0, half);
+  ctx.lineTo(size, half);
+  ctx.stroke();
+  // Sampled cells: at least ~6% of the square so a single share in a 128x128 block stays visible.
+  const min = size * 0.06;
+  const d = Math.max(cell, min);
+  const inset = cell >= 6 ? Math.max(1, cell * 0.12) : 0;
+  for (const [key, st] of t.cells) {
+    const [r, c] = key.split(",").map(Number);
+    const x = c * cell + cell / 2 - d / 2;
+    const y = r * cell + cell / 2 - d / 2;
+    ctx.fillStyle = COLORS[st.s];
+    ctx.globalAlpha = cell < min ? 0.85 : 1;
+    ctx.fillRect(x + inset, y + inset, d - 2 * inset, d - 2 * inset);
+    ctx.globalAlpha = 1;
+    const age = now && st.at ? now - st.at : Infinity;
+    if (age < 1000) {
+      const k = age / 1000;
+      ctx.strokeStyle = COLORS[st.s];
+      ctx.globalAlpha = 1 - k;
+      ctx.lineWidth = 2;
+      const g = d * (0.2 + k);
+      ctx.strokeRect(x - g / 2, y - g / 2, d + g, d + g);
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function quadrant(t, r, c) {
+  const k = t.width / 2;
+  if (r < k && c < k) return "original data";
+  if (r < k) return "row parity";
+  if (c < k) return "column parity";
+  return "parity of parity";
+}
+
+function newestTile() {
+  return Math.max(-1, ...state.tiles.keys());
+}
+
+function setFocus(height) {
+  if (state.focus !== height) {
+    state.tiles.get(state.focus)?.el.classList.remove("focused");
+    state.focus = height;
+    state.tiles.get(height)?.el.classList.add("focused");
+  }
+  renderFocusInfo();
+}
+
+function renderFocusInfo() {
+  const t = state.tiles.get(state.focus);
+  if (!t) return;
+  const k = t.width / 2;
+  $("f-height").innerText = `Block #${t.height}`;
+  const status = t.done ? (t.failed ? "✗ sampling failed" : "✓ available") : "sampling…";
+  $("f-meta").innerText = `· ${t.width}×${t.width} extended square (${k}×${k} original) · ${t.cells.size} shares · ${status}${state.pinned ? " · pinned (click again to follow)" : ""}`;
+  $("f-samples").innerHTML = t.log
+    .map((e) => {
+      const st = t.cells.get(`${e.r},${e.c}`);
+      const res = st.s === "ok" ? `<span class="ok">✓ verified</span>` : st.s === "bad" ? `<span class="bad">✗ failed</span>` : `<span style="color:#7c5cff">requested</span>`;
+      return `<tr><td class="mono">(${e.r}, ${e.c})</td><td class="dim">${quadrant(t, e.r, e.c)}</td><td>${res}</td><td class="dim">${st.after != null ? ms(st.after) : ""}</td></tr>`;
+    })
+    .join("");
+}
+
+function repaint(t) {
+  drawSquare(t.ctx, 208, t);
+  if (t.height === state.focus) renderFocusInfo();
+}
+
+// The large square animates continuously so newly sampled cells pulse.
+function animateFocus() {
+  const t = state.tiles.get(state.focus);
+  if (t) drawSquare($("focus").getContext("2d"), 720, t, performance.now());
+  requestAnimationFrame(animateFocus);
 }
 
 function onEvent(ev) {
@@ -219,16 +324,26 @@ function onEvent(ev) {
   const type = get(event, "type");
   if (type === "sampling_started") {
     const t = tile(Number(get(event, "height")), Number(get(event, "square_width")));
+    const now = performance.now();
+    t.start = now;
     for (const s of get(event, "shares") || []) {
       const [r, c] = [Number(s[0]), Number(s[1])];
-      t.cells.set(`${r},${c}`, "pending");
-      paint(t, r, c, "#7c5cff");
+      if (!t.cells.has(`${r},${c}`)) t.log.push({ r, c });
+      t.cells.set(`${r},${c}`, { s: "pending", at: now });
     }
+    // Follow the newest block being sampled unless the user pinned one, but hold a block with
+    // blobs (wider than the 2x2 empty square, so only some cells get sampled) for a few seconds.
+    const cur = state.tiles.get(state.focus);
+    const hold = cur && cur.width > 2 && t.width <= 2 && (!cur.done || now - cur.doneAt < 5000);
+    if (!state.pinned && !hold && t.height >= newestTile()) setFocus(t.height);
+    repaint(t);
   } else if (type === "share_sampling_result") {
     const t = tile(Number(get(event, "height")), Number(get(event, "square_width")));
     const [r, c, failed] = [Number(get(event, "row")), Number(get(event, "column")), get(event, "failed")];
-    t.cells.set(`${r},${c}`, failed ? "bad" : "ok");
-    paint(t, r, c, failed ? "#ff5c7a" : "#39d98a");
+    const now = performance.now();
+    if (!t.cells.has(`${r},${c}`)) t.log.push({ r, c });
+    t.cells.set(`${r},${c}`, { s: failed ? "bad" : "ok", at: now, after: now - t.start });
+    repaint(t);
     failed ? state.samplesBad++ : state.samplesOk++;
     $("ln-samples").innerText = `${state.samplesOk} / ${state.samplesBad}`;
   } else if (type === "sampling_result") {
@@ -238,10 +353,12 @@ function onEvent(ev) {
     const tookMs = typeof took === "number" ? took : took ? Number(get(took, "secs") || 0) * 1000 + Number(get(took, "nanos") || 0) / 1e6 : NaN;
     if (t) {
       t.done = true;
+      t.doneAt = performance.now();
       t.failed = !!get(event, "failed");
       t.el.classList.add(t.failed ? "failed" : "done");
       t.foot.innerHTML = `<span class="${t.failed ? "bad" : "ok"}">${t.failed ? "✗ failed" : "✓ available"}</span><span>${ms(tookMs)}</span>`;
       updateRowStatus(height);
+      if (height === state.focus) renderFocusInfo();
     }
     state.sampled++;
     state.took.push(tookMs);
@@ -291,6 +408,7 @@ async function main() {
   await loadValidators();
   await backfill();
   subscribeBlocks();
+  requestAnimationFrame(animateFocus);
   startLightNode();
 }
 

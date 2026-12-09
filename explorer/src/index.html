@@ -42,9 +42,26 @@
 
     <section class="card">
       <h2>Data availability sampling in your browser</h2>
-      <p class="dim small">Each tile is a block's extended data square (2k × 2k shares). Lit cells are the shares
-        your node requested from the network and verified against the block's data root with NMT proofs.
-        The header itself was accepted only after checking the Commonware certificate (&gt; 2/3 of stake).</p>
+      <p class="dim small">Each square is a block's extended data square: 2k × 2k shares, the original k × k data
+        (top-left, brighter) plus its erasure-coded extension. Your node picks random cells, fetches those shares
+        from the network and checks each against the block's data root with an NMT proof. The header itself was
+        accepted only after checking the Commonware certificate (&gt; 2/3 of stake).</p>
+      <div class="focus">
+        <div class="focus-sq"><canvas id="focus" width="720" height="720"></canvas></div>
+        <div class="focus-info">
+          <div class="focus-h"><b id="f-height">waiting for a block…</b> <span id="f-meta" class="dim"></span></div>
+          <div class="legend">
+            <span><i style="background:#2a3340"></i>original data</span>
+            <span><i style="background:#1a2028"></i>erasure-coded extension</span>
+            <span><i style="background:#7c5cff"></i>requested</span>
+            <span><i style="background:#39d98a"></i>verified</span>
+            <span><i style="background:#ff5c7a"></i>failed</span>
+          </div>
+          <table class="samples"><thead><tr><th>share (row, col)</th><th>quadrant</th><th>result</th><th>after</th></tr></thead>
+            <tbody id="f-samples"></tbody></table>
+        </div>
+      </div>
+      <h2 style="margin-top:14px">Recent blocks</h2>
       <div id="tiles" class="tiles"></div>
     </section>
 
