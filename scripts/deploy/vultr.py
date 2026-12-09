@@ -38,15 +38,18 @@ CHAIN_ID = os.environ.get("CHAIN_ID", "simplex-devnet-1")
 # (region, city, [lat, lon]) per genesis validator.
 VALIDATOR_REGIONS = [
     ("ewr", "New Jersey", [40.73, -74.17]),
-    ("ams", "Amsterdam", [52.37, 4.90]),
-    ("sgp", "Singapore", [1.35, 103.82]),
+    ("ord", "Chicago", [41.88, -87.63]),
+    ("dfw", "Dallas", [32.78, -96.80]),
     ("lax", "Los Angeles", [34.05, -118.24]),
 ]
 STAKES = os.environ.get("STAKES", "300,300,100,100")
 INFRA_REGION = ("ewr", "New Jersey", [40.73, -74.17])
 VALIDATOR_PLAN = os.environ.get("VALIDATOR_PLAN", "vc2-2c-4gb")
 INFRA_PLAN = os.environ.get("INFRA_PLAN", "vc2-4c-8gb")
-OS_NAME = os.environ.get("OS_NAME", "Ubuntu 25.10 x64")
+# Run the full node, bridge, explorer and blob generator on val0's server instead of a separate
+# one (e.g. when the account's monthly fee limit allows no fifth server).
+COLOCATE = os.environ.get("COLOCATE", "1") == "1"
+OS_NAME = os.environ.get("OS_NAME", "Ubuntu 26.04 LTS x64")
 
 SIMD = os.environ.get("SIMD", os.path.join(ROOT, "build/celestia-appd"))
 NODE = os.environ.get("NODE", os.path.join(ROOT, "target/release/abci-simplex"))
@@ -56,6 +59,10 @@ EXPLORER = os.path.join(ROOT, "explorer/dist")
 
 N = len(VALIDATOR_REGIONS)
 FULL = N  # index of the infra server's full node
+# The bridge reads blocks and finality proofs from a node that has the finalization certificate of
+# every height. A node that caught up by backfill only has certificates from then on, so use node0
+# (a validator on the same server, live from genesis) rather than the full node.
+BRIDGE_CORE = int(os.environ.get("BRIDGE_CORE", "0"))
 REMOTE = "/opt/cw"
 
 
@@ -123,7 +130,10 @@ def ssh(ip, cmd, check=True, capture=True):
 
 
 def rsync(ip, src, dst, *extra):
-    subprocess.run(["rsync", "-az", "--partial", *extra, "-e", "ssh " + " ".join(map(shlex.quote, SSH_OPTS)),
+    # rsync creates only the last path component; make the parents first.
+    parent = dst.rstrip("/").rsplit("/", 1)[0] or "/"
+    subprocess.run(["rsync", "-az", "--partial", *extra, f"--rsync-path=mkdir -p {shlex.quote(parent)} && rsync",
+                    "-e", "ssh " + " ".join(map(shlex.quote, SSH_OPTS)),
                     src, f"root@{ip}:{dst}"], check=True)
 
 
@@ -171,7 +181,8 @@ def create_servers(s):
     servers = s.setdefault("servers", {})
     oid = os_id()
     wanted = {f"val{i}": (r[0], VALIDATOR_PLAN) for i, r in enumerate(VALIDATOR_REGIONS)}
-    wanted["infra"] = (INFRA_REGION[0], INFRA_PLAN)
+    if not COLOCATE:
+        wanted["infra"] = (INFRA_REGION[0], INFRA_PLAN)
     for name, (region, plan) in wanted.items():
         if name in servers:
             continue
@@ -205,8 +216,12 @@ def create_servers(s):
 
 # ---- chain -------------------------------------------------------------------------------------
 
+def infra_ip(s):
+    return s["servers"]["infra" if "infra" in s["servers"] else "val0"]["ip"]
+
+
 def host_of(s, i):
-    return s["servers"]["infra" if i == FULL else f"val{i}"]["ip"]
+    return infra_ip(s) if i == FULL else s["servers"][f"val{i}"]["ip"]
 
 
 def init_homes(s):
@@ -230,6 +245,7 @@ def node_unit(s, i):
 Description=celestia-appd (node{i})
 After=network-online.target
 [Service]
+Environment=HOME=/root
 ExecStart={REMOTE}/bin/celestia-appd start --home {home} --with-comet=false --transport socket --address tcp://127.0.0.1:{abci_port(i)} --force-no-bbr
 Restart=always
 RestartSec=3
@@ -242,7 +258,7 @@ Description=abci-simplex (node{i})
 After=cw-app{i}.service
 Requires=cw-app{i}.service
 [Service]
-Environment=RUST_LOG=info
+Environment=HOME=/root RUST_LOG=info
 ExecStart={REMOTE}/bin/abci-simplex start --home {home} --abci tcp://127.0.0.1:{abci_port(i)} --p2p 0.0.0.0:{p2p_port(i)} --p2p-dialable {ip}:{p2p_port(i)} --rpc 127.0.0.1:{rpc_port(i)} --grpc 127.0.0.1:{block_api_port(i)} --moniker node{i}{boot}
 Restart=always
 RestartSec=3
@@ -257,21 +273,29 @@ def provision_base(ip):
     ssh(ip, "sysctl -qw net.core.rmem_max=7500000 net.core.wmem_max=7500000 && "
             "printf 'net.core.rmem_max=7500000\\nnet.core.wmem_max=7500000\\n' > /etc/sysctl.d/90-quic.conf && "
             f"mkdir -p {REMOTE}/bin && (command -v rsync >/dev/null || (apt-get -qq update && apt-get -qq install -y rsync)) && "
-            "(ufw disable >/dev/null 2>&1 || true)")
+            "(ufw disable >/dev/null 2>&1 || true) && "
+            "(swapon --show | grep -q /swapfile || (fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile "
+            "&& swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab))")
 
 
 def deploy_nodes(s):
     homes = init_homes(s)
+    done = set()
     for i in range(N + 1):
         ip = host_of(s, i)
-        provision_base(ip)
+        if ip not in done:
+            provision_base(ip)
+            done.add(ip)
         rsync(ip, SIMD, f"{REMOTE}/bin/celestia-appd")
         rsync(ip, NODE, f"{REMOTE}/bin/abci-simplex")
         rsync(ip, os.path.join(homes, f"val{i}") + "/", f"{REMOTE}/val{i}/", "--exclude", "*.log", "--exclude", "*.pid")
         app, node = node_unit(s, i)
         put(ip, f"/etc/systemd/system/cw-app{i}.service", app)
         put(ip, f"/etc/systemd/system/cw-node{i}.service", node)
-        ssh(ip, f"systemctl daemon-reload && systemctl enable -q --now cw-app{i} && sleep 3 && systemctl enable -q --now cw-node{i}")
+        # Re-runs leave running nodes alone: a restarted node backfills the heights it missed
+        # without their finalization certificates, so it can't serve their light proofs.
+        ssh(ip, f"systemctl daemon-reload && systemctl enable -q cw-app{i} cw-node{i} && "
+                f"(systemctl is-active -q cw-node{i} || (systemctl restart cw-app{i} && sleep 3 && systemctl restart cw-node{i}))")
         print(f"node{i} started on {ip}")
 
 
@@ -295,7 +319,7 @@ def sslip(ip):
 
 
 def deploy_infra(s):
-    ip = s["servers"]["infra"]["ip"]
+    ip = infra_ip(s)
     if not wait_height(ip, FULL, 2):
         sys.exit("the full node is not syncing; check `vultr.py ssh infra` → journalctl -u cw-node4")
     genesis_hash = json.loads(ssh(ip, f"curl -sf '127.0.0.1:{rpc_port(FULL)}/block?height=1'"))["result"]["block_id"]["hash"]
@@ -312,8 +336,8 @@ def deploy_infra(s):
 Description=celestia-node bridge
 After=cw-node{FULL}.service
 [Service]
-Environment={env}
-ExecStart={REMOTE}/bin/celestia bridge start --node.store {bridge} --keyring.backend test --core.ip 127.0.0.1 --core.port {app_grpc_port(FULL)} --core.commonware 127.0.0.1:{block_api_port(FULL)} --rpc.port 26800 --rpc.skip-auth --rpc.addr 127.0.0.1
+Environment=HOME=/root {env}
+ExecStart={REMOTE}/bin/celestia bridge start --node.store {bridge} --keyring.backend test --core.ip 127.0.0.1 --core.port {app_grpc_port(BRIDGE_CORE)} --core.commonware 127.0.0.1:{block_api_port(BRIDGE_CORE)} --rpc.port 26800 --rpc.skip-auth --rpc.addr 127.0.0.1
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -376,14 +400,14 @@ WantedBy=multi-user.target
 Description=blob generator (PayForBlobs)
 After=cw-node{FULL}.service
 [Service]
-Environment=APPD={REMOTE}/bin/celestia-appd CLIENT_HOME={REMOTE}/client RPC=http://127.0.0.1:{rpc_port(FULL)} CHAIN_ID={CHAIN_ID}
+Environment=HOME=/root APPD={REMOTE}/bin/celestia-appd CLIENT_HOME={REMOTE}/client RPC=http://127.0.0.1:{rpc_port(FULL)} CHAIN_ID={CHAIN_ID}
 ExecStart=/usr/bin/python3 {REMOTE}/bin/blobgen.py
 Restart=always
 RestartSec=10
 [Install]
 WantedBy=multi-user.target
 """)
-    ssh(ip, "systemctl daemon-reload && systemctl enable -q --now cw-bridge && sleep 15 && "
+    ssh(ip, "systemctl daemon-reload && systemctl enable -q cw-bridge && systemctl restart cw-bridge && sleep 15 && "
             "systemctl enable -q --now cw-bootnodes.timer && systemctl start cw-bootnodes && "
             "systemctl enable -q --now cw-caddy cw-blobgen")
     print(f"explorer: https://{host}/")
@@ -418,7 +442,7 @@ def status():
         except Exception:
             st = "down"
         print(f"node{i} {ip:15} {st}")
-    infra = s["servers"]["infra"]["ip"]
+    infra = infra_ip(s)
     bn = ssh(infra, f"cat {REMOTE}/www/bootnodes.json 2>/dev/null || true", check=False).strip()
     print(f"bridge bootnodes: {bn[:120]}{'…' if len(bn) > 120 else ''}")
     print(f"explorer: https://{sslip(infra)}/")
@@ -462,7 +486,7 @@ def main():
     elif cmd == "ssh":
         s = load_state()
         who = sys.argv[2]
-        ip = s["servers"]["infra" if who == "infra" else f"val{who}"]["ip"]
+        ip = infra_ip(s) if who == "infra" else s["servers"][f"val{who}"]["ip"]
         os.execvp("ssh", ["ssh", *SSH_OPTS[:-2], f"root@{ip}", *sys.argv[3:]])
     else:
         sys.exit(__doc__)
