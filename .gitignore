@@ -3,3 +3,4 @@ build/
 .devnet*/
 .e2e*.log
 __pycache__/
+.deploy/

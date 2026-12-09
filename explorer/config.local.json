@@ -1,0 +1,7 @@
+{
+  "chain_id": "simplex-devnet-1",
+  "rpc": "/rpc",
+  "bootnodes_url": "/bootnodes.json",
+  "validators": [],
+  "bridges": []
+}

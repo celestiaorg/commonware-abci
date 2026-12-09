@@ -138,9 +138,13 @@ struct StartArgs {
     /// Directory for consensus storage and the block index (default: <home>/simplex).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// P2P listen/dial address.
+    /// P2P listen address.
     #[arg(long, default_value = "127.0.0.1:3000")]
     p2p: SocketAddr,
+    /// P2P address peers dial (default: --p2p). Set it when listening on 0.0.0.0 or behind NAT,
+    /// e.g. --p2p 0.0.0.0:3000 --p2p-dialable 203.0.113.7:3000.
+    #[arg(long)]
+    p2p_dialable: Option<SocketAddr>,
     /// Bootstrap peers as <hex node key>@<ip:port> (comma separated).
     #[arg(long, value_delimiter = ',')]
     bootstrappers: Vec<String>,
@@ -499,7 +503,7 @@ fn start(args: StartArgs) {
             ),
             &union(&namespace, b"_P2P"),
             args.p2p,
-            args.p2p,
+            args.p2p_dialable.unwrap_or(args.p2p),
             bootstrappers.clone(),
             NZUsize!(MAX_VALIDATORS + 64),
             max_message_size([consensus_payload, marshal_payload, sync::MAX_CHUNK + 65_536]),

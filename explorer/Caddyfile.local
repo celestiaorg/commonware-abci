@@ -1,0 +1,14 @@
+# Local explorer: caddy run --config explorer/Caddyfile.local (from the repo root)
+:8088 {
+	root * explorer/dist
+	handle_path /rpc/* {
+		reverse_proxy 127.0.0.1:26657
+	}
+	handle /bootnodes.json {
+		root * .devnet
+		file_server
+	}
+	handle {
+		file_server
+	}
+}

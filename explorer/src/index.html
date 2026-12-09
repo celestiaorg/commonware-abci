@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>commonware-abci · celestia devnet explorer</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="dim">commonware</span> &gt; <b>abci</b> <span class="dim">×</span> celestia</div>
+    <div class="chain"><span id="chain-id">…</span> · <span id="engine">simplex</span></div>
+  </header>
+  <div class="warn">Experimental, unaudited test devnet. Every header below is verified <b>in your browser</b>
+    by a Lumina light node (Rust → wasm) that checks the Commonware finalization certificate and samples the data square.</div>
+
+  <main>
+    <section class="top">
+      <div id="map" class="card"></div>
+      <div class="card stats">
+        <h2>Chain</h2>
+        <div class="grid">
+          <div><label>Height</label><span id="s-height">–</span></div>
+          <div><label>Epoch · View</label><span id="s-epoch">–</span></div>
+          <div><label>Block time</label><span id="s-blocktime">–</span></div>
+          <div><label>Seen by browser</label><span id="s-latency">–</span></div>
+          <div><label>Validators</label><span id="s-vals">–</span></div>
+          <div><label>Last proposer</label><span id="s-proposer">–</span></div>
+        </div>
+        <h2>Your light node <span id="ln-state" class="pill">starting</span></h2>
+        <div class="grid">
+          <div><label>Peers</label><span id="ln-peers">–</span></div>
+          <div><label>Verified head</label><span id="ln-head">–</span></div>
+          <div><label>Blocks sampled</label><span id="ln-sampled">0</span></div>
+          <div><label>Samples (ok / failed)</label><span id="ln-samples">0 / 0</span></div>
+          <div><label>Avg sampling time</label><span id="ln-took">–</span></div>
+          <div><label>Peer id</label><span id="ln-peerid" class="mono small">–</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Data availability sampling in your browser</h2>
+      <p class="dim small">Each tile is a block's extended data square (2k × 2k shares). Lit cells are the shares
+        your node requested from the network and verified against the block's data root with NMT proofs.
+        The header itself was accepted only after checking the Commonware certificate (&gt; 2/3 of stake).</p>
+      <div id="tiles" class="tiles"></div>
+    </section>
+
+    <section class="card">
+      <h2>Timeline</h2>
+      <table>
+        <thead><tr><th>Height</th><th>Time</th><th>Proposer</th><th>View</th><th>Txs</th><th>Square</th>
+          <th>Data root</th><th>Seen</th><th>Light node</th></tr></thead>
+        <tbody id="blocks"></tbody>
+      </table>
+    </section>
+  </main>
+  <footer class="dim small">
+    <a href="https://github.com/celestiaorg/commonware-abci">commonware-abci</a> ·
+    <a href="https://github.com/Ferret-san/lumina/tree/commonware">lumina (commonware branch)</a> ·
+    <a href="https://github.com/Ferret-san/celestia-node/tree/commonware">celestia-node (commonware branch)</a>
+  </footer>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="main.js"></script>
+</body>
+</html>

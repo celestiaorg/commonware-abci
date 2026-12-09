@@ -1,0 +1,14 @@
+{
+  "name": "commonware-abci-explorer",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "lumina-node": "file:./lumina/js",
+    "lumina-node-wasm": "file:./lumina/pkg"
+  },
+  "devDependencies": {
+    "webpack": "^5.98.0",
+    "webpack-cli": "^5.1.4"
+  }
+}
