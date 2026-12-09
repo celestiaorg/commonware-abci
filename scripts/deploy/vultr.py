@@ -332,7 +332,11 @@ def deploy_infra(s):
     rsync(ip, os.path.join(ROOT, "explorer/bootnodes.sh"), f"{REMOTE}/bin/bootnodes.sh")
     rsync(ip, os.path.join(ROOT, "scripts/deploy/blobgen.py"), f"{REMOTE}/bin/blobgen.py")
     bridge = f"{REMOTE}/bridge"
-    env = f"CELESTIA_CUSTOM={CHAIN_ID}:{genesis_hash}"
+    # The shrex server's per-peer rate and stream limits make browser light nodes wait: most of
+    # their sample requests hit Lumina's 1 s open-stream timeout and are retried, so a 16-share
+    # square takes seconds. Fine to lift on a demo bridge whose only clients are explorers.
+    env = (f"CELESTIA_CUSTOM={CHAIN_ID}:{genesis_hash} CELESTIA_SHREX_DISABLE_RATE_LIMITING=1 "
+           "CELESTIA_SHREX_DISABLE_RESOURCE_LIMITS=1")
     ssh(ip, f"test -d {bridge} || ({env} {REMOTE}/bin/celestia bridge init --node.store {bridge} --keyring.backend test >/dev/null 2>&1 && "
             f"sed -i 's|^  ListenAddresses = .*|  ListenAddresses = [\"/ip4/{ip}/tcp/2121\", \"/ip4/{ip}/udp/2121/quic-v1\", \"/ip4/{ip}/udp/2121/quic-v1/webtransport\"]|; "
             f"s|^  NoAnnounceAddresses = .*|  NoAnnounceAddresses = []|' {bridge}/config.toml)")

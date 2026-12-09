@@ -32,7 +32,7 @@ h2 + .grid { margin-bottom: 16px; }
 .tile canvas { width: 104px; height: 104px; display: block; background: #161b21; border-radius: 3px; cursor: pointer; }
 .tile.focused { border-color: var(--accent); }
 .focus { display: grid; grid-template-columns: 360px 1fr; gap: 18px; align-items: start; }
-.focus-sq canvas { width: 360px; height: 360px; display: block; border-radius: 4px; background: #161b21; }
+.focus-sq canvas { width: 360px; height: 360px; transition: none; display: block; border-radius: 4px; background: #161b21; }
 .focus-h { font-size: 15px; margin-bottom: 8px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11px; color: var(--dim); margin-bottom: 10px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }

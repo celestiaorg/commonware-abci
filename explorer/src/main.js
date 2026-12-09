@@ -194,7 +194,8 @@ function tile(height, width) {
   drawSquare(ctx, 208, t);
   canvas.onclick = () => {
     state.pinned = state.focus !== height || !state.pinned;
-    setFocus(state.pinned ? height : newestTile());
+    if (state.pinned) setFocus(height);
+    else renderFocusInfo();
   };
   // Keep tiles ordered by height, newest first.
   const tiles = $("tiles");
@@ -212,10 +213,21 @@ function tile(height, width) {
   return t;
 }
 
-const COLORS = { pending: "#7c5cff", ok: "#39d98a", bad: "#ff5c7a" };
+const COLORS = { pending: [124, 92, 255], ok: [57, 217, 138], bad: [255, 92, 122] };
+const FADE = 350; // ms for a cell to fade into its new color
+
+function cellColor(st, now) {
+  const to = COLORS[st.s];
+  const k = now == null || st.at == null ? 1 : Math.min(1, Math.max(0, (now - st.at) / FADE));
+  const e = 1 - (1 - k) * (1 - k); // ease-out
+  // Fade from the previous state's color (or the empty cell) to the new one.
+  const from = st.prev ? COLORS[st.prev] : [42, 51, 64];
+  const c = to.map((v, i) => Math.round(from[i] + (v - from[i]) * e));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
 
 // Draws a 2k x 2k extended data square at `size` px: quadrants, cell grid, sampled cells.
-// `now` (ms) makes cells sampled in the last second glow.
+// With `now` (ms), cells fade into their current color.
 function drawSquare(ctx, size, t, now) {
   const w = t.width;
   const cell = size / w;
@@ -245,28 +257,12 @@ function drawSquare(ctx, size, t, now) {
   ctx.moveTo(0, half);
   ctx.lineTo(size, half);
   ctx.stroke();
-  // Sampled cells: at least ~6% of the square so a single share in a 128x128 block stays visible.
-  const min = size * 0.06;
-  const d = Math.max(cell, min);
-  const inset = cell >= 6 ? Math.max(1, cell * 0.12) : 0;
+  // Sampled cells fill exactly their grid cell (inside the grid lines).
+  const inset = cell >= 6 ? Math.max(1, cell * 0.08) : 0;
   for (const [key, st] of t.cells) {
     const [r, c] = key.split(",").map(Number);
-    const x = c * cell + cell / 2 - d / 2;
-    const y = r * cell + cell / 2 - d / 2;
-    ctx.fillStyle = COLORS[st.s];
-    ctx.globalAlpha = cell < min ? 0.85 : 1;
-    ctx.fillRect(x + inset, y + inset, d - 2 * inset, d - 2 * inset);
-    ctx.globalAlpha = 1;
-    const age = now && st.at ? now - st.at : Infinity;
-    if (age < 1000) {
-      const k = age / 1000;
-      ctx.strokeStyle = COLORS[st.s];
-      ctx.globalAlpha = 1 - k;
-      ctx.lineWidth = 2;
-      const g = d * (0.2 + k);
-      ctx.strokeRect(x - g / 2, y - g / 2, d + g, d + g);
-      ctx.globalAlpha = 1;
-    }
+    ctx.fillStyle = cellColor(st, now);
+    ctx.fillRect(c * cell + inset, r * cell + inset, cell - 2 * inset, cell - 2 * inset);
   }
 }
 
@@ -282,8 +278,28 @@ function newestTile() {
   return Math.max(-1, ...state.tiles.keys());
 }
 
+// Show each block in height order for a moment after it's sampled; skip ahead only when far
+// behind. Blocks with blobs stay up longer than empty 2x2 ones.
+function advanceFocus(now) {
+  if (state.pinned) return;
+  const cur = state.tiles.get(state.focus);
+  const later = [...state.tiles.keys()].filter((h) => h > (state.focus ?? -1)).sort((a, b) => a - b);
+  if (!later.length) return;
+  const backlog = later.filter((h) => state.tiles.get(h).done).length;
+  if (cur) {
+    // Normal pace when caught up; after a slow block, fast-forward through the finished ones.
+    const dwell = backlog > 1 ? Math.max(120, 600 / backlog) : cur.width > 2 ? 1500 : 600;
+    const stuck = now - cur.start > 15000;
+    const shown = now - (state.focusAt || 0);
+    if (!stuck && !(cur.done && now - cur.doneAt > dwell && shown > dwell)) return;
+  }
+  // Always the next block in height order; jump only when hopelessly behind (e.g. tab hidden).
+  setFocus(later.length > 40 ? later[later.length - 1] : later[0]);
+}
+
 function setFocus(height) {
   if (state.focus !== height) {
+    state.focusAt = performance.now();
     state.tiles.get(state.focus)?.el.classList.remove("focused");
     state.focus = height;
     state.tiles.get(height)?.el.classList.add("focused");
@@ -314,8 +330,13 @@ function repaint(t) {
 
 // The large square animates continuously so newly sampled cells pulse.
 function animateFocus() {
+  const now = performance.now();
   const t = state.tiles.get(state.focus);
-  if (t) drawSquare($("focus").getContext("2d"), 720, t, performance.now());
+  if (t) {
+    drawSquare($("focus").getContext("2d"), 720, t, now);
+    // Cross-fade when the view moves to another block.
+    $("focus").style.opacity = Math.min(1, 0.25 + (now - (state.focusAt || 0)) / 250);
+  }
   requestAnimationFrame(animateFocus);
 }
 
@@ -329,20 +350,16 @@ function onEvent(ev) {
     for (const s of get(event, "shares") || []) {
       const [r, c] = [Number(s[0]), Number(s[1])];
       if (!t.cells.has(`${r},${c}`)) t.log.push({ r, c });
-      t.cells.set(`${r},${c}`, { s: "pending", at: now });
+      if (!t.cells.has(`${r},${c}`)) t.cells.set(`${r},${c}`, { s: "pending", at: now });
     }
-    // Follow the newest block being sampled unless the user pinned one, but hold a block with
-    // blobs (wider than the 2x2 empty square, so only some cells get sampled) for a few seconds.
-    const cur = state.tiles.get(state.focus);
-    const hold = cur && cur.width > 2 && t.width <= 2 && (!cur.done || now - cur.doneAt < 5000);
-    if (!state.pinned && !hold && t.height >= newestTile()) setFocus(t.height);
     repaint(t);
   } else if (type === "share_sampling_result") {
     const t = tile(Number(get(event, "height")), Number(get(event, "square_width")));
     const [r, c, failed] = [Number(get(event, "row")), Number(get(event, "column")), get(event, "failed")];
     const now = performance.now();
     if (!t.cells.has(`${r},${c}`)) t.log.push({ r, c });
-    t.cells.set(`${r},${c}`, { s: failed ? "bad" : "ok", at: now, after: now - t.start });
+    const prev = t.cells.get(`${r},${c}`)?.s;
+    t.cells.set(`${r},${c}`, { s: failed ? "bad" : "ok", prev, at: now, after: now - t.start });
     repaint(t);
     failed ? state.samplesBad++ : state.samplesOk++;
     $("ln-samples").innerText = `${state.samplesOk} / ${state.samplesBad}`;
@@ -409,6 +426,8 @@ async function main() {
   await backfill();
   subscribeBlocks();
   requestAnimationFrame(animateFocus);
+  // Stepping through blocks runs on a timer: animation frames pause while the tab is hidden.
+  setInterval(() => advanceFocus(performance.now()), 100);
   startLightNode();
 }
 
