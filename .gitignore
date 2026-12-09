@@ -4,3 +4,4 @@ build/
 .e2e*.log
 __pycache__/
 .deploy/
+.deploy-up.log
